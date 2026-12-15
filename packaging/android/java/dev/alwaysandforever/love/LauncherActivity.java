@@ -446,9 +446,12 @@ public class LauncherActivity extends Activity {
                      ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw, 1 << 16))) {
                     ZipEntry entry;
                     while ((entry = zip.getNextEntry()) != null) {
-                        File out = new File(staging, entry.getName());
+                        // Windows zips can name entries with backslashes (assets\\minecraft\\...);
+                        // Android would take those as one flat file name, so the game finds no textures.
+                        String name = entry.getName().replace('\\', '/');
+                        File out = new File(staging, name);
                         if (!out.getCanonicalPath().startsWith(stagingRoot)) continue; // no ../ escapes
-                        if (entry.isDirectory()) {
+                        if (entry.isDirectory() || name.endsWith("/")) {
                             out.mkdirs();
                             continue;
                         }

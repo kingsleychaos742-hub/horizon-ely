@@ -4,6 +4,7 @@
 # It makes "Always and Forever game files.zip" on your Desktop. Copy that to the phone
 # and pick it with "Import game files" in the app.
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $roots = @(
@@ -28,6 +29,16 @@ $desktop = [Environment]::GetFolderPath('Desktop')
 $zip = Join-Path $desktop 'Always and Forever game files.zip'
 if (Test-Path $zip) { Remove-Item $zip }
 Write-Host "Zipping... this can take a few minutes."
-[System.IO.Compression.ZipFile]::CreateFromDirectory($source, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+# Entries named with forward slashes, which every zip reader (Android's too) takes as folders.
+$archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+  $prefix = $source.TrimEnd('\') + '\'
+  foreach ($file in Get-ChildItem $source -Recurse -File) {
+    $name = $file.FullName.Substring($prefix.Length).Replace('\', '/')
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $name, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+  }
+} finally {
+  $archive.Dispose()
+}
 $zipSize = (Get-Item $zip).Length / 1MB
 Write-Host ("Done: {0} ({1:N0} MB). Copy it to your phone and pick it with Import game files." -f $zip, $zipSize) -ForegroundColor Green

@@ -66,8 +66,14 @@ fn android_main(app: AndroidApp) {
         Err(error) => eprintln!("Always and Forever: the game thread did not start: {error}"),
     }
     // A finished game ends the process, so the next start is a fresh one (winit makes one event
-    // loop per process).
-    std::process::exit(0);
+    // loop per process). `_exit`, not `process::exit`: exit's thread-local destructors would detach
+    // this thread from Java while android-activity still holds it attached, which jni turns into a
+    // panic (the "left: 2, right: 0" crash on closing).
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: ends the process at once; nothing of ours needs to run after this.
+    unsafe { libc::_exit(0) }
 }
 
 /// The launcher screen's arguments, or the folders alone when it wrote none.
