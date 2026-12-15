@@ -12,18 +12,55 @@
 //! where it lifts, so buttons, slots and sliders work as with a mouse. The phone's Back key is
 //! Escape. The window's surface goes with Android's Suspended and comes back with Resumed.
 use super::*;
-use horizon_client::android_controls::{TouchControls, camera_counts, hotbar_slot};
+use horizon_client::android_controls::{Settings, TouchControls, camera_counts, hotbar_slot};
 use std::cell::RefCell;
+
+/// The launcher's control settings (Settings > Controls), written next to `launch-args.txt`.
+const TOUCH_SETTINGS: &str = "touch-controls.txt";
+
+/// The touch settings the launcher wrote into the app's files folder (`HORIZON_PRIVATE`, set by
+/// horizon-android before the game starts), over the factory ones. A missing file or key keeps
+/// the factory value.
+fn launcher_touch_settings() -> Settings {
+    let mut settings = Settings::default();
+    let Some(dir) = std::env::var_os("HORIZON_PRIVATE") else {
+        return settings;
+    };
+    let path = std::path::Path::new(&dir).join(TOUCH_SETTINGS);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            settings.apply_text(&text);
+            horizon_client::android_host::progress(&format!(
+                "touch: settings from {} ({:?})",
+                path.display(),
+                settings.mode
+            ));
+        }
+        Err(_) => horizon_client::android_host::progress("touch: factory settings"),
+    }
+    settings
+}
 
 /// The touch state of the game on this thread (the phone runs one game, on the activity's
 /// thread).
-#[derive(Default)]
 struct TouchState {
     controls: TouchControls,
     /// The finger playing the mouse over a screen, while it is down.
     pointer: Option<u64>,
     /// The device of the last touch, for the mouse events the pointer finger makes.
     device: Option<winit::event::DeviceId>,
+}
+
+impl Default for TouchState {
+    fn default() -> Self {
+        let mut controls = TouchControls::default();
+        controls.settings = launcher_touch_settings();
+        Self {
+            controls,
+            pointer: None,
+            device: None,
+        }
+    }
 }
 
 thread_local! {
@@ -209,6 +246,8 @@ impl Game<'_> {
             t.controls.clear();
             t.pointer = None;
         });
+        // A controller's releases while the window is gone never come: nothing stays held.
+        horizon_client::android_pads::release_all();
     }
     /// Android gave the window back: a new surface on it, at its size now, and a frame.
     pub(super) fn android_window_resumed(&mut self) {

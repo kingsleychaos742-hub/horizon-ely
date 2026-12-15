@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "tools/fixtures/paper-trace-mod"]
+exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "third_party/winit", "tools/fixtures/paper-trace-mod"]
 members = [
     "crates/horizon-guest-stack",
     "crates/horizon-mod-vocab",
@@ -125,6 +125,13 @@ naga = { path = "third_party/naga" }
 # game died before main on CPUs without it (Core 2, #7264; THIRD_PARTY_NOTICES.md). Drop this and
 # the folder once a libmimalloc-sys release has microsoft/mimalloc#1291's fix.
 libmimalloc-sys = { path = "third_party/libmimalloc-sys" }
+# winit 0.30.13 with an input hook on Android (`winit::platform::android::set_input_hook`, taken
+# from Starling): its Android backend makes touches of a controller's sticks and unknown keys of its
+# buttons, and the app never sees the raw events. The game takes a controller's events there
+# (crates/horizon-client/src/android_pads.rs) and plays them as a pad. A few lines in the Android
+# backend, marked "Horizon's patch"; nothing changes on the other platforms. Drop this and the
+# folder once winit reports controllers on Android.
+winit = { path = "third_party/winit" }
 
 # Line tables keep file:line in backtraces; full debug info made every
 # example and test binary hundreds of megabytes and slow to link.

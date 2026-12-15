@@ -84,6 +84,7 @@ fn android_main(app: AndroidApp) {
     }
     eprintln!("Always and Forever: starting with {args:?}");
 
+    pad_describer(&app);
     horizon_client::android_host::set_app(app);
     horizon_client::android_host::progress("starting the game on the activity's thread");
     let result = std::panic::catch_unwind(move || horizon_game::main_with_args(args));
@@ -138,6 +139,74 @@ fn launch_args(private: &Path) -> Vec<OsString> {
         args.push("--fullscreen".into());
     }
     args
+}
+
+/// The Java VM, for [`describe_pad`].
+static VM: std::sync::OnceLock<jni::JavaVM> = std::sync::OnceLock::new();
+
+/// Hands the game what Android knows of a controller (horizon_client::android_pads), which needs
+/// JNI and so `unsafe`, which the game's crate forbids.
+fn pad_describer(app: &AndroidApp) {
+    // SAFETY: android-activity's pointer is the process's JavaVM, valid for its whole life.
+    match unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
+        Ok(vm) => {
+            let _ = VM.set(vm);
+            horizon_client::android_pads::set_describer(describe_pad);
+        }
+        Err(e) => eprintln!("Always and Forever: no Java VM for controllers: {e}"),
+    }
+}
+
+/// `InputDevice.getDevice(id)`'s name and USB ids; `None` once Android no longer knows it.
+fn describe_pad(device: i32) -> Option<horizon_client::android_pads::PadInfo> {
+    use jni::objects::{JString, JValue};
+    let vm = VM.get()?;
+    // The game's thread is android-activity's, already attached: this attaches nothing then.
+    let mut jenv = vm.attach_current_thread_permanently().ok()?;
+    let found = jenv.with_local_frame(8, |jenv| -> jni::errors::Result<_> {
+        let pad = jenv
+            .call_static_method(
+                "android/view/InputDevice",
+                "getDevice",
+                "(I)Landroid/view/InputDevice;",
+                &[JValue::Int(device)],
+            )?
+            .l()?;
+        if pad.is_null() {
+            return Ok(None);
+        }
+        let name = JString::from(
+            jenv.call_method(&pad, "getName", "()Ljava/lang/String;", &[])?
+                .l()?,
+        );
+        let name: String = if name.is_null() {
+            String::new()
+        } else {
+            jenv.get_string(&name)?.into()
+        };
+        let vendor = jenv.call_method(&pad, "getVendorId", "()I", &[])?.i()?;
+        let product = jenv.call_method(&pad, "getProductId", "()I", &[])?.i()?;
+        let id = |v: i32| u16::try_from(v).ok().filter(|v| *v != 0);
+        Ok(Some(horizon_client::android_pads::PadInfo {
+            name,
+            vendor: id(vendor),
+            product: id(product),
+        }))
+    });
+    match found {
+        Ok(found) => found,
+        Err(e) => {
+            if jenv.exception_check().unwrap_or(false) {
+                let _ = jenv.exception_clear();
+            }
+            eprintln!("Always and Forever: controller {device}: {e}");
+            // Not known to be gone: a failed call must not disconnect a pad that is there.
+            Some(horizon_client::android_pads::PadInfo {
+                name: format!("Controller {device}"),
+                ..Default::default()
+            })
+        }
+    }
 }
 
 /// Sends standard output and error to `path`, replacing the last run's.

@@ -160,6 +160,15 @@ bundles (Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen), both under
 change: `mi_popcount` in `include/mimalloc/bits.h` uses mimalloc's portable bit count on MSVC
 x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264).
 
+## winit
+
+`third_party/winit` is [winit](https://github.com/rust-windowing/winit) 0.30.13 by the winit
+contributors, under the Apache License 2.0 (`LICENSE` in that folder). One change, taken from
+Starling: an input hook on Android (`winit::platform::android::set_input_hook`, marked "Horizon's
+patch" in `src/platform/android.rs` and `src/platform_impl/android/mod.rs`) that sees each input
+event before the Android backend does, so the game can read physical controllers. Its examples and
+tests are left out. Nothing changes on other platforms.
+
 ## Pixelify Sans
 
 `crates/horizon-theme/fonts/PixelifySans-*.ttf` is [Pixelify Sans](https://github.com/eifetx/Pixelify-Sans)

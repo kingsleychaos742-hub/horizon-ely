@@ -645,6 +645,7 @@ public class LauncherActivity extends Activity {
                 else if (world != null && !world.isEmpty()) args.append("--quickPlaySingleplayer\n").append(world).append('\n');
                 for (String extra : splitArgs(prefs.getString("gameArgs", ""))) args.append(extra).append('\n');
                 writeText(new File(getFilesDir(), "launch-args.txt"), args.toString());
+                writeText(new File(getFilesDir(), "touch-controls.txt"), SettingsPage.touchControlsText(prefs));
                 runOnUiThread(() -> {
                     say("");
                     startActivity(new Intent(this, GameActivity.class));

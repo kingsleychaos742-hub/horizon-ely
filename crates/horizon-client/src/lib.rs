@@ -12,6 +12,9 @@ pub mod android_host;
 /// The touch controls of the phone build (game/interface/android_touch.rs plays them).
 #[cfg(target_os = "android")]
 pub mod android_controls;
+/// Physical controllers on the phone build, read from Android's input events (game/interface/pad).
+#[cfg(target_os = "android")]
+pub mod android_pads;
 
 // The game's allocator lives in the library, not the executable: the prebuilt game (arismoko/horizon#589) is this crate as a
 // dylib, and the allocator must be the one its code and the mods' executable share. The Windows and macOS archives

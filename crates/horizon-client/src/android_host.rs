@@ -46,6 +46,8 @@ pub fn new_event_loop() -> Result<EventLoop<()>, EventLoopError> {
     #[cfg(target_os = "android")]
     {
         use winit::platform::android::EventLoopBuilderExtAndroid;
+        // A controller's events are taken before winit makes touches of them (android_pads.rs).
+        crate::android_pads::install();
         let mut builder = EventLoop::builder();
         match app() {
             Some(app) => {

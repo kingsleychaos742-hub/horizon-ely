@@ -69,6 +69,9 @@ pub(super) struct Pads {
     devices: hardware::Devices,
     /// The virtual pad of `horizon-ctl pad`.
     injected: PadState,
+    /// Android: the physical controller that played at the last read (its device id).
+    #[cfg(target_os = "android")]
+    android_active: Option<i32>,
     /// The virtual pad was in use at the last poll.
     virtual_input: bool,
     /// Buttons a `pad ... tap` releases at the next poll.
@@ -230,8 +233,51 @@ mod hardware {
     use serde_json::{Value, json};
 
     impl Pads {
+        #[cfg(not(target_os = "android"))]
         pub(super) fn read(&mut self) -> PadState {
             PadState::default()
+        }
+        /// Android: the physical controllers Android's input events bring
+        /// (horizon_client::android_pads), as gilrs' are read on a computer.
+        #[cfg(target_os = "android")]
+        pub(super) fn read(&mut self) -> PadState {
+            use horizon_client::controller_ui::Device;
+            use horizon_client::gamepad::GlyphStyle;
+            let poll = horizon_client::android_pads::poll();
+            for info in &poll.connected {
+                self.connections.push(super::Connection::Connected(GlyphStyle::of_device(
+                    info.vendor,
+                    info.product,
+                )));
+            }
+            for active in poll.disconnected {
+                self.connections
+                    .push(super::Connection::Disconnected { active });
+            }
+            let device_of = |info: horizon_client::android_pads::PadInfo| Device {
+                name: info.name,
+                vendor: info.vendor,
+                product: info.product,
+            };
+            let active = poll.active.as_ref().map(|(id, _, _)| *id);
+            // Another pad, or none: its A going away isn't a release.
+            if active != self.android_active {
+                self.android_active = active;
+                self.menu.armed = None;
+                self.radial.cancel();
+                self.menu.stop_craft();
+            }
+            match poll.active {
+                Some((_, info, state)) => {
+                    self.style = GlyphStyle::of_device(info.vendor, info.product);
+                    self.device = Some(device_of(info));
+                    state
+                }
+                None => {
+                    self.device = poll.first.map(device_of);
+                    PadState::default()
+                }
+            }
         }
         pub(in crate::game) fn release_hardware(&mut self) {}
     }
@@ -392,8 +438,15 @@ impl Game<'_> {
             focused: self.focused,
             osk: self.pad_keyboard_captures(),
             dialog: self.dialog_open() || self.code_of_conduct.is_some(),
-            enabled: self.settings.controller.enabled,
+            enabled: self.pad_enabled(),
         }
+    }
+
+    /// The pad path plays: the Controllers setting is on, or on Android always, since the touch
+    /// controls ride it (physical controllers still follow the setting there: `poll_pads` reads
+    /// none while it is off).
+    pub(super) fn pad_enabled(&self) -> bool {
+        self.settings.controller.enabled || cfg!(target_os = "android")
     }
 
     /// Once per loop iteration: read the pads and act on button changes.
@@ -410,7 +463,7 @@ impl Game<'_> {
         // A registered input source drives in the pad modules' place: they read no pad and act on
         // nothing, as when controllers are off, so a pad's events can't disagree with what the
         // source answers.
-        if !self.settings.controller.enabled || self.input_source.is_some() {
+        if !self.pad_enabled() || self.input_source.is_some() {
             self.pad_output_off();
             self.pad_cancel_inputs(event_loop);
             // The radial menu closed with the pad: its overlay fades out, as for a cancel.
@@ -431,6 +484,8 @@ impl Game<'_> {
             // go of the run's A held in a menu. A held button lets go as the run starts and is
             // held again after it.
             _ if self.scripted_run() => PadState::default(),
+            // Android with Controllers off: the touch controls alone, no physical pad.
+            _ if !self.settings.controller.enabled => PadState::default(),
             Some(state) => state,
             None => self.pad.read(),
         };
@@ -872,8 +927,7 @@ impl Game<'_> {
     }
 
     fn pad_move_axes(&self) -> Option<[f32; 2]> {
-        let settings = &self.settings.controller;
-        if !settings.enabled
+        if !self.pad_enabled()
             || self.pad_in_menu()
             || !self.pad_focused()
             || (self.pad_radial_captures() && self.pad_radial_selects(0))
@@ -959,7 +1013,7 @@ impl Game<'_> {
     /// The right stick turns the view, once per frame (`Entity.turn`).
     pub(super) fn pad_look(&mut self, seconds: f32) {
         let settings = &self.settings.controller;
-        if !settings.enabled
+        if !self.pad_enabled()
             || self.pad_in_menu()
             || self.player.is_none()
             || !self.pad_focused()

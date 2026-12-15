@@ -134,6 +134,13 @@ pub struct Settings {
     pub dynamic_area_y: f32,
     pub sensitivity: f32,
     pub invert_y: bool,
+    /// A tap on Sneak latches it until tapped again (a double tap on the D-pad), whatever the
+    /// game's own Sneak setting says.
+    pub toggle_sneak: bool,
+    /// Every control's size, times this (the launcher's "Button size").
+    pub button_scale: f32,
+    /// Every control's opacity, times this (the launcher's "Button opacity").
+    pub button_opacity: f32,
     /// 0 automatic, 1 always shown, 2 hidden, per control.
     pub button_visibility: [u8; 14],
     pub layouts: [[Placement; 14]; 3],
@@ -184,6 +191,9 @@ impl Default for Settings {
             dynamic_area_y: 1.0,
             sensitivity: 1.0,
             invert_y: false,
+            toggle_sneak: false,
+            button_scale: 1.0,
+            button_opacity: 1.0,
             button_visibility,
             layouts,
         }
@@ -225,7 +235,73 @@ impl Settings {
         if self.left_handed {
             p.center[0] = 1.0 - p.center[0];
         }
+        p.size *= self.button_scale.clamp(0.25, 3.0);
+        p.opacity *= self.button_opacity.clamp(0.0, 1.0);
         p
+    }
+
+    /// The launcher's `touch-controls.txt`: `key=value` lines over these settings. Unknown keys,
+    /// blank lines, `#` comments and values that don't parse leave the setting as it was.
+    pub fn apply_text(&mut self, text: &str) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            self.apply(key.trim(), value.trim());
+        }
+    }
+
+    /// One `key=value` of [`Self::apply_text`]; false when the key or value isn't known.
+    pub fn apply(&mut self, key: &str, value: &str) -> bool {
+        let flag = || match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => Some(true),
+            "0" | "false" | "off" | "no" => Some(false),
+            _ => None,
+        };
+        let number = |lo: f32, hi: f32| {
+            value
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(lo, hi))
+        };
+        let shown = |s: &mut Self, c: Control| {
+            flag().map(|on| s.button_visibility[c as usize] = if on { 0 } else { 2 })
+        };
+        let done = match key {
+            "mode" => match value.to_ascii_lowercase().as_str() {
+                "crosshair" | "0" => Some(Mode::Crosshair),
+                "tap" | "1" => Some(Mode::Tap),
+                "dpad" | "2" => Some(Mode::Dpad),
+                _ => None,
+            }
+            .map(|m| self.mode = m),
+            "dynamic_joystick" => flag().map(|v| self.dynamic_joystick = v),
+            "sprint_button" => flag().map(|v| self.sprint_button = v),
+            "sprint_with_joystick" => flag().map(|v| self.sprint_with_joystick = v),
+            "sprint_toggle" => flag().map(|v| self.sprint_toggle = v),
+            "swap_jump_sneak" => flag().map(|v| self.swap_jump_sneak = v),
+            "toggle_sneak" => flag().map(|v| self.toggle_sneak = v),
+            "split_controls" => flag().map(|v| self.split_controls = v),
+            "crosshair_gestures" => flag().map(|v| self.crosshair_gestures = v),
+            "attack_button_look" => flag().map(|v| self.attack_button_look = v),
+            "left_handed" => flag().map(|v| self.left_handed = v),
+            "offhand_button" => flag().map(|v| self.offhand_button = v),
+            "shield_button" => flag().map(|v| self.shield_button = v),
+            "invert_y" => flag().map(|v| self.invert_y = v),
+            "chat_button" => shown(self, Control::Chat),
+            "perspective_button" => shown(self, Control::Perspective),
+            "sensitivity" => number(0.05, 5.0).map(|v| self.sensitivity = v),
+            "button_scale" => number(0.25, 3.0).map(|v| self.button_scale = v),
+            "button_opacity" => number(0.0, 1.0).map(|v| self.button_opacity = v),
+            "dynamic_area" => number(0.05, 1.0).map(|v| self.dynamic_area_x = v),
+            _ => None,
+        };
+        done.is_some()
     }
 }
 
@@ -470,7 +546,7 @@ impl TouchControls {
                 Some(Control::Settings | Control::Debug) => Role::Ignore,
                 Some(Control::Sneak)
                     if self.settings.mode == Mode::Dpad
-                        && self.toggle_crouch
+                        && (self.toggle_crouch || self.settings.toggle_sneak)
                         && !self.vertical_movement =>
                 {
                     // The classic D-pad toggles crouching on a double tap.
@@ -480,11 +556,26 @@ impl TouchControls {
                         .take()
                         .is_some_and(|t| now.duration_since(t) < Duration::from_millis(300))
                     {
-                        Role::Button(Button::RightStick)
+                        if self.toggle_crouch {
+                            // The game's own toggle takes the press.
+                            Role::Button(Button::RightStick)
+                        } else {
+                            self.latched_controls ^= 1 << (Control::Sneak as u16);
+                            Role::Ignore
+                        }
                     } else {
                         self.last_sneak_tap = Some(now);
                         Role::Ignore
                     }
+                }
+                Some(Control::Sneak)
+                    if self.settings.toggle_sneak
+                        && !self.toggle_crouch
+                        && !self.vertical_movement =>
+                {
+                    // Toggle sneak with the game holding to sneak: the button latches.
+                    self.latched_controls ^= 1 << (Control::Sneak as u16);
+                    Role::Ignore
                 }
                 Some(Control::Sprint)
                     if self.settings.sprint_toggle
@@ -856,6 +947,37 @@ mod tests {
         assert!(t.poll_state().held(Button::South));
         t.update(3, jump, false, true);
         assert!(!t.poll_state().held(Button::South));
+    }
+
+    #[test]
+    fn the_launchers_file_sets_what_it_names() {
+        let mut s = Settings::default();
+        s.apply_text(
+            "# comment\nmode=dpad\ndynamic_joystick=0\nsensitivity=1.5\nbutton_scale=9\n\
+             button_opacity=abc\nnonsense=1\nchat_button=false\nswap_jump_sneak=true\n",
+        );
+        assert_eq!(s.mode, Mode::Dpad);
+        assert!(!s.dynamic_joystick);
+        assert_eq!(s.sensitivity, 1.5);
+        assert_eq!(s.button_scale, 3.0);
+        assert_eq!(s.button_opacity, 1.0);
+        assert!(s.swap_jump_sneak);
+        assert!(!s.visible(Control::Chat));
+        assert!(!s.apply("mode", "sideways"));
+    }
+
+    #[test]
+    fn toggle_sneak_latches_on_a_tap() {
+        let mut t = TouchControls::default();
+        t.viewport(1920, 1080);
+        t.settings.toggle_sneak = true;
+        let sneak = t.placement(Control::Sneak).center;
+        t.update(4, sneak, true, false);
+        t.update(4, sneak, false, true);
+        assert!(t.poll_state().held(Button::RightStick));
+        t.update(5, sneak, true, false);
+        t.update(5, sneak, false, true);
+        assert!(!t.poll_state().held(Button::RightStick));
     }
 
     #[test]
