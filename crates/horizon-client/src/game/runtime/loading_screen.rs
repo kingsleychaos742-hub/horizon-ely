@@ -108,8 +108,13 @@ impl Loading {
     }
     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            // Android: the same window, a new native surface (`android_resumed`).
+            #[cfg(target_os = "android")]
+            self.android_resumed();
             return;
         }
+        #[cfg(target_os = "android")]
+        horizon_client::android_host::progress("loading screen: creating the window");
         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
         let fullscreen =
             self.settings.fullscreen || self.options.as_ref().is_some_and(|o| o.fullscreen);
@@ -204,6 +209,43 @@ impl Loading {
         }
 
         self.window = Some(window);
+        #[cfg(target_os = "android")]
+        horizon_client::android_host::progress("loading screen: window and boot renderer ready");
+    }
+    /// Android gave the window back (Resumed after Suspended): a new surface on it, and a frame.
+    #[cfg(target_os = "android")]
+    fn android_resumed(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let size = window.inner_size();
+        horizon_client::android_host::progress(&format!(
+            "loading screen: resumed at {}x{}",
+            size.width, size.height
+        ));
+        if let Some(renderer) = &mut self.renderer
+            && renderer.detached
+            && let Err(e) = renderer.resume(size.width, size.height)
+        {
+            horizon_client::android_host::progress(&format!(
+                "loading screen: the window's surface did not come back: {e}"
+            ));
+        }
+        window.request_redraw();
+    }
+    /// Android took the window away (Suspended): its surface goes now, while the native window
+    /// still exists; nothing draws until `resumed`.
+    #[cfg(target_os = "android")]
+    pub(super) fn android_suspended(&mut self) {
+        horizon_client::android_host::progress("loading screen: suspended, surface dropped");
+        if let Some(renderer) = &mut self.renderer {
+            renderer.suspend();
+        }
+    }
+    /// The window has no surface (Android, between Suspended and Resumed): the world renderer
+    /// can't be made on it yet, so the handoff waits.
+    fn detached(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|r| r.detached)
     }
     pub(super) fn window_event(
         &mut self,
@@ -215,9 +257,18 @@ impl Loading {
             return;
         }
         follow_keymap(&mut event);
-        if let Err(error) = self.menu_event(event_loop, event) {
-            self.error = Some(error);
-            event_loop.exit();
+        // Android: a finger is the mouse on the title screen, and Back is Escape, as in the game
+        // (game/interface/android_touch.rs).
+        #[cfg(target_os = "android")]
+        let events = loading_touch_events(super::android_touch::android_back_as_escape(event));
+        #[cfg(not(target_os = "android"))]
+        let events = [event];
+        for event in events {
+            if let Err(error) = self.menu_event(event_loop, event) {
+                self.error = Some(error);
+                event_loop.exit();
+                return;
+            }
         }
     }
     /// The menu bundle arrived: rebuild the loading screen with the real atlas
@@ -339,6 +390,8 @@ impl Loading {
         }
         if !self.shown {
             self.shown = true;
+            #[cfg(target_os = "android")]
+            horizon_client::android_host::progress("loading screen: first frame drawn");
             startup::mark("loading_screen.shown");
             log::info!(
                 "Horizon: loading screen shown after {} ms",
@@ -351,6 +404,8 @@ impl Loading {
         mut loaded: Loaded,
     ) -> Result<Option<Box<dyn GameApp<'static>>>> {
         let handoff_at = Instant::now();
+        #[cfg(target_os = "android")]
+        horizon_client::android_host::progress("resources loaded: building the world renderer");
         let mut options = self.options.take().ok_or("loading already finished")?;
         options.resources = loaded.root.clone();
         // StartupMenu owns world selection until it can hand it to Game.
@@ -455,6 +510,8 @@ impl Loading {
             horizon_client::options_file::V::Bool(true),
         );
         game.settings.save(&Game::options_path());
+        #[cfg(target_os = "android")]
+        horizon_client::android_host::progress("handoff done: the game takes the window");
         log::info!(
             "Horizon: startup handoff {} ms (renderer {} ms, start_game {} ms)",
             handoff_at.elapsed().as_millis(),
@@ -463,6 +520,53 @@ impl Loading {
         );
         Ok(Some(app_hook::app_for(game)))
     }
+}
+
+#[cfg(target_os = "android")]
+thread_local! {
+    /// The finger that is the mouse on the loading and title screens, while it is down.
+    static LOADING_POINTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Android: a finger on the loading and title screens as the mouse (the pointer moves where it
+/// is, the left button goes down where it lands and up where it lifts); other events as they are.
+#[cfg(target_os = "android")]
+fn loading_touch_events(event: WindowEvent) -> Vec<WindowEvent> {
+    use winit::event::TouchPhase;
+    let WindowEvent::Touch(touch) = event else {
+        return vec![event];
+    };
+    let pointer = LOADING_POINTER.with(std::cell::Cell::get);
+    if pointer.is_some_and(|id| id != touch.id) {
+        return Vec::new();
+    }
+    if pointer.is_none() && touch.phase != TouchPhase::Started {
+        return Vec::new();
+    }
+    let device_id = touch.device_id;
+    let mut events = vec![WindowEvent::CursorMoved {
+        device_id,
+        position: touch.location,
+    }];
+    let state = match touch.phase {
+        TouchPhase::Started => {
+            LOADING_POINTER.with(|p| p.set(Some(touch.id)));
+            Some(ElementState::Pressed)
+        }
+        TouchPhase::Ended | TouchPhase::Cancelled => {
+            LOADING_POINTER.with(|p| p.set(None));
+            Some(ElementState::Released)
+        }
+        TouchPhase::Moved => None,
+    };
+    if let Some(state) = state {
+        events.push(WindowEvent::MouseInput {
+            device_id,
+            state,
+            button: MouseButton::Left,
+        });
+    }
+    events
 }
 
 /// The application: the loading screen until the resources are ready, then
@@ -508,6 +612,7 @@ impl ApplicationHandler for App {
                     return;
                 }
                 match if loading.menu.reload_packs
+                    || loading.detached()
                     || !loading.ready_for_handoff()
                     || !loading.world_resources_done()
                 {
@@ -540,6 +645,14 @@ impl ApplicationHandler for App {
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
         if let App::Ready(game) = self {
             game.exiting(event_loop);
+        }
+    }
+    /// Android takes the window away in the background (only Android sends this here).
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        match self {
+            App::Loading(loading) => loading.android_suspended(),
+            App::Ready(game) => game.suspended(_event_loop),
         }
     }
 }

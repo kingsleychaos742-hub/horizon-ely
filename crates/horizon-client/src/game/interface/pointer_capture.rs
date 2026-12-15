@@ -272,6 +272,10 @@ impl Game<'_> {
                 Some(CursorGrabMode::Locked)
             } else if window.set_cursor_grab(CursorGrabMode::Confined).is_ok() {
                 Some(CursorGrabMode::Confined)
+            } else if cfg!(target_os = "android") {
+                // A phone has no pointer to lock (winit refuses the grab): the touch controls
+                // play the grabbed mouse, so the world counts as captured all the same.
+                Some(CursorGrabMode::Locked)
             } else {
                 None
             };

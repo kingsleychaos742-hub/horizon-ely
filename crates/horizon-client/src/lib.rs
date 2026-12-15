@@ -9,6 +9,9 @@ pub use horizon_client_lib::*;
 pub mod entry;
 /// The event loop on Android (Always and Forever's phone build) and everywhere else.
 pub mod android_host;
+/// The touch controls of the phone build (game/interface/android_touch.rs plays them).
+#[cfg(target_os = "android")]
+pub mod android_controls;
 
 // The game's allocator lives in the library, not the executable: the prebuilt game (arismoko/horizon#589) is this crate as a
 // dylib, and the allocator must be the one its code and the mods' executable share. The Windows and macOS archives

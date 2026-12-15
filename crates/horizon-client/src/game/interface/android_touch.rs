@@ -1,0 +1,233 @@
+// game-module-cfg: target_os = "android"
+// Adapted from Horizon Android at fa548eb7abe91c194d3780e4580b9746323cd606 (MIT), through
+// Starling 0.9.2 (sunrise-client-gameplay/src/game/starling/touch and window_handler.rs).
+// Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE.
+//! Always and Forever on Android: fingers and the phone's window.
+//!
+//! In the world, fingers play the touch controls (`horizon_client::android_controls`): their pad
+//! joins the controllers' in `poll_pads`, a drag turns the camera as the grabbed mouse does, and
+//! a tap on the hotbar picks its slot. Over a screen (the title, menus, the inventory, chat), one
+//! finger is the mouse: it moves the pointer, presses the left button where it lands and lets go
+//! where it lifts, so buttons, slots and sliders work as with a mouse. The phone's Back key is
+//! Escape. The window's surface goes with Android's Suspended and comes back with Resumed.
+use super::*;
+use horizon_client::android_controls::{TouchControls, camera_counts, hotbar_slot};
+use std::cell::RefCell;
+
+/// The touch state of the game on this thread (the phone runs one game, on the activity's
+/// thread).
+#[derive(Default)]
+struct TouchState {
+    controls: TouchControls,
+    /// The finger playing the mouse over a screen, while it is down.
+    pointer: Option<u64>,
+    /// The device of the last touch, for the mouse events the pointer finger makes.
+    device: Option<winit::event::DeviceId>,
+}
+
+thread_local! {
+    static TOUCH: RefCell<TouchState> = RefCell::new(TouchState::default());
+}
+
+/// The phone's Back key as Escape (pause, close a screen, back out of a menu); winit reports it
+/// as the browser's Back, which no binding knows.
+pub(super) fn android_back_as_escape(mut event: WindowEvent) -> WindowEvent {
+    use winit::keyboard::{Key, NamedKey};
+    if let WindowEvent::KeyboardInput { event: key, .. } = &mut event
+        && key.logical_key == Key::Named(NamedKey::BrowserBack)
+    {
+        key.logical_key = Key::Named(NamedKey::Escape);
+        key.physical_key = PhysicalKey::Code(KeyCode::Escape);
+        key.text = None;
+    }
+    event
+}
+
+impl Game<'_> {
+    /// The world is on screen with nothing over it: fingers play the controls.
+    fn touch_playing(&self) -> bool {
+        self.title.is_none() && self.screen == Screen::Playing && self.player.is_some()
+    }
+    /// The drawable surface's size in pixels.
+    fn touch_surface(&self) -> [u32; 2] {
+        match (&self.renderer, &self.window) {
+            (Some(r), _) => [r.config.width.max(1), r.config.height.max(1)],
+            (None, Some(w)) => {
+                let size = w.inner_size();
+                [size.width.max(1), size.height.max(1)]
+            }
+            (None, None) => [1, 1],
+        }
+    }
+    /// winit's `Touch`, before anything else sees the event.
+    pub(super) fn android_touch(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        id: WindowId,
+        touch: winit::event::Touch,
+    ) {
+        use winit::event::TouchPhase;
+        let size = self.touch_surface();
+        let point = [
+            (touch.location.x / f64::from(size[0])) as f32,
+            (touch.location.y / f64::from(size[1])) as f32,
+        ];
+        let started = touch.phase == TouchPhase::Started;
+        let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
+        let playing = self.touch_playing();
+        let (owned, pointer) = TOUCH.with(|t| {
+            let mut t = t.borrow_mut();
+            t.device = Some(touch.device_id);
+            (t.controls.owns_pointer(touch.id), t.pointer)
+        });
+        self.last_input = Instant::now();
+        // The finger that is the mouse stays the mouse until it lifts, whatever opens.
+        if pointer == Some(touch.id) || (!owned && !playing) {
+            self.touch_pointer(event_loop, id, touch, started, ended, pointer);
+            return;
+        }
+        if !playing && !owned {
+            return;
+        }
+        // A tap on the hotbar picks its slot, as a number key does.
+        if started && playing {
+            let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
+            let at = [point[0] * gui.width, point[1] * gui.height];
+            if let Some(slot) = hotbar_slot(gui.width, gui.height, at)
+                && TOUCH.with(|t| t.borrow().controls.control_at(point).is_none())
+            {
+                if !self.spectator() {
+                    self.selected = slot;
+                }
+                TOUCH.with(|t| t.borrow_mut().controls.ignore(touch.id));
+                return;
+            }
+        }
+        let turn = TOUCH.with(|t| {
+            let mut t = t.borrow_mut();
+            t.controls.viewport(size[0], size[1]);
+            t.controls.update(touch.id, point, started, ended)
+        });
+        if playing && turn != [0.0; 2] {
+            let settings = TOUCH.with(|t| t.borrow().controls.settings.clone());
+            let [dx, dy] = camera_counts(turn, size[0], size[1], &settings);
+            // MouseHandler.onMove with the pointer grabbed: applied once per frame.
+            self.mouse.add_motion(dx, dy);
+        }
+    }
+    /// One finger as the mouse over a screen: the pointer moves where it is, the left button goes
+    /// down where it lands and up where it lifts.
+    fn touch_pointer(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        id: WindowId,
+        touch: winit::event::Touch,
+        started: bool,
+        ended: bool,
+        pointer: Option<u64>,
+    ) {
+        if started && pointer.is_some() {
+            // A second finger while one is the mouse: ignored.
+            return;
+        }
+        let device_id = touch.device_id;
+        let moved = WindowEvent::CursorMoved {
+            device_id,
+            position: touch.location,
+        };
+        self.handle_window_event(event_loop, id, moved, input_trace::InputOrigin::User);
+        if started {
+            TOUCH.with(|t| t.borrow_mut().pointer = Some(touch.id));
+            self.handle_window_event(
+                event_loop,
+                id,
+                WindowEvent::MouseInput {
+                    device_id,
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                },
+                input_trace::InputOrigin::User,
+            );
+        } else if ended {
+            TOUCH.with(|t| t.borrow_mut().pointer = None);
+            self.handle_window_event(
+                event_loop,
+                id,
+                WindowEvent::MouseInput {
+                    device_id,
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                },
+                input_trace::InputOrigin::User,
+            );
+        }
+    }
+    /// The touch controls' pad for this poll (`poll_pads` joins it to the controllers'). Over a
+    /// screen the controls hold nothing: a screen that opened under a finger lets go of it.
+    pub(super) fn android_touch_pad(&mut self) -> horizon_client::gamepad::PadState {
+        let playing = self.touch_playing();
+        let sneaking = self.keys.held(horizon_client::actions::Action::Sneak);
+        let flying = self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.flying);
+        TOUCH.with(|t| {
+            let mut t = t.borrow_mut();
+            let controls = &mut t.controls;
+            controls.in_menu = !playing;
+            controls.sneaking = sneaking;
+            controls.toggle_crouch = self.settings.toggle_crouch;
+            controls.set_vertical_movement(flying);
+            if !playing && controls.has_fingers() {
+                controls.clear();
+            }
+            controls.poll_state()
+        })
+    }
+    /// The touch controls over the world's HUD.
+    pub(super) fn android_touch_draw(&mut self, batch: &mut HudBatch) {
+        if !self.touch_playing() {
+            return;
+        }
+        let size = self.touch_surface();
+        TOUCH.with(|t| {
+            let mut t = t.borrow_mut();
+            t.controls.viewport(size[0], size[1]);
+            t.controls.draw(batch, &self.gui.atlas);
+        });
+    }
+    /// Android took the window away: its surface goes now, while the native window still
+    /// exists, and every finger lets go.
+    pub(super) fn android_window_suspended(&mut self) {
+        horizon_client::android_host::progress("game: suspended, surface dropped");
+        if let Some(renderer) = &mut self.renderer {
+            renderer.suspend();
+        }
+        TOUCH.with(|t| {
+            let mut t = t.borrow_mut();
+            t.controls.clear();
+            t.pointer = None;
+        });
+    }
+    /// Android gave the window back: a new surface on it, at its size now, and a frame.
+    pub(super) fn android_window_resumed(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let size = window.inner_size();
+        horizon_client::android_host::progress(&format!(
+            "game: resumed at {}x{}",
+            size.width, size.height
+        ));
+        if let Some(renderer) = &mut self.renderer
+            && renderer.detached
+            && let Err(e) = renderer.resume(size.width, size.height)
+        {
+            horizon_client::android_host::progress(&format!(
+                "game: the window's surface did not come back: {e}"
+            ));
+        }
+        window.request_redraw();
+    }
+}

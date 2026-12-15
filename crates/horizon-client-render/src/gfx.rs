@@ -2349,6 +2349,9 @@ pub struct Renderer {
     readback: readback::Readback,
     pub info: wgpu::AdapterInfo,
     pub suspended: bool,
+    /// Android took the window away (`suspend`): no surface and nothing drawn until `resume`,
+    /// whatever size the window reports meanwhile.
+    pub detached: bool,
     /// Why the last window frame was not drawn; `None` once one is (`not_drawn`).
     not_drawn: Option<NotDrawn>,
     /// The reason the frame being drawn names at its way out, for `render` to settle.
@@ -5660,6 +5663,7 @@ impl Renderer {
             readback: readback::Readback::default(),
             info,
             suspended: !drawable_size(size.width, size.height, max_side),
+            detached: false,
             not_drawn: None,
             refusal: None,
             acquire_validation_failures: 0,
@@ -5996,6 +6000,42 @@ impl Renderer {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             self.surface.take().and_then(|s| Arc::try_unwrap(s).ok());
     }
+    /// The window is going away (Android destroys its native window in the background or when
+    /// the activity is covered): drop its surface now, while the window it was made from still
+    /// exists, and draw nothing until [`Self::resume`]. Not kept as the spare
+    /// (`release_surface`): `resume` would take it back, on a window that is gone, and draw to
+    /// nothing. Adapted from Starling's surface_lifecycle (MIT).
+    pub fn suspend(&mut self) {
+        self.frame_gen.stop();
+        self.stop_display_reader();
+        self.queue.wait();
+        self.surface = None;
+        *self
+            .spare_surface
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.suspended = true;
+        self.detached = true;
+    }
+    /// The window is back, maybe at another size: a new surface on it.
+    pub fn resume(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.offscreen.is_some() && !self.detached {
+            return Ok(());
+        }
+        if !drawable_size(width, height, self.device.limits().max_texture_dimension_2d) {
+            return Ok(());
+        }
+        let resized = [width, height] != [self.config.width, self.config.height];
+        self.config.width = width;
+        self.config.height = height;
+        self.detached = false;
+        self.recreate_surface()?;
+        if resized {
+            self.remake_depth();
+        }
+        self.suspended = false;
+        Ok(())
+    }
     /// Reattach a window after surface loss or a failed renderer replacement.
     pub fn recreate_surface(&mut self) -> Result<()> {
         self.queue.wait();
@@ -6108,6 +6148,12 @@ impl Renderer {
     /// ([`drawable_size`]) keeps the last one and draws nothing until the next.
     pub fn resize(&mut self, width: u32, height: u32) {
         if self.frame_export.is_some() {
+            return;
+        }
+        // Android: the window is away (`suspend`). A size it reports meanwhile is kept for
+        // `resume`, never turned into an offscreen target, which `recreate_surface` would take
+        // for an offscreen renderer and leave the window without its surface.
+        if self.detached {
             return;
         }
         let max = self.device.limits().max_texture_dimension_2d;

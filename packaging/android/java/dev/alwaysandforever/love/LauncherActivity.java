@@ -7,21 +7,25 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Color;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -29,349 +33,618 @@ import android.widget.Toast;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
-import java.util.UUID;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * Always and Forever's start screen: the couple scene, sign in with Ely.by, import the game files
- * made on the PC, and Play. Play renews the Ely.by sign-in, writes the session file and the game's
- * arguments into the app's storage, and opens GameActivity (crates/horizon-android reads them).
+ * Always and Forever's launcher on the phone, drawn as the PC launcher's love edition
+ * (launcher/src/love_chrome.rs): the couple's scene behind everything, the dark sidebar with the
+ * name, the pages (Play, Versions, Mods, Servers, Skins, Settings) and the player's card with its
+ * menu of accounts above it; Play's "Welcome back / Ready to play?" with the instance picker and
+ * PLAY along the bottom. In portrait the sidebar folds into a bar on top.
+ *
+ * <p>Play renews the active Ely.by account, writes files/session.json and files/launch-args.txt
+ * and opens GameActivity in its own process (crates/horizon-android reads them).
  */
 public class LauncherActivity extends Activity {
-    private static final String AUTH = "https://authserver.ely.by/auth/";
-    private static final int PICK_ZIP = 4101;
-    private static final int PURPLE = 0xFF8A3FFC;
-    private static final int PURPLE_LIGHT = 0xFFC9A2FF;
-    private static final int PANEL = 0xD90B0614;
+    static final int PICK_ZIP = 4101;
 
-    private SharedPreferences prefs;
-    private LinearLayout accountBox;
+    enum Page {
+        PLAY("Play"), VERSIONS("Versions"), MODS("Mods"), SERVERS("Servers"), SKINS("Skins"), SETTINGS("Settings");
+        final String title;
+
+        Page(String title) {
+            this.title = title;
+        }
+    }
+
+    SharedPreferences prefs;
+    Ui ui;
+    Images images;
+    Accounts accounts;
+    GameFiles game;
+    Catalog catalog;
+
+    private Page page = Page.PLAY;
+    private FrameLayout root;
+    private FrameLayout content;
     private TextView status;
-    private TextView filesLine;
     private Button playButton;
-    private Button importButton;
-    private boolean busy;
+    private PopupWindow menu;
+    boolean busy;
+    /** The last line said, so a rebuilt screen shows it again. */
+    private String lastSaid = "";
+
+    ModsPage modsPage;
+    SettingsPage settingsPage;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("love", MODE_PRIVATE);
-        if (prefs.getString("clientToken", null) == null) {
-            prefs.edit().putString("clientToken", UUID.randomUUID().toString()).apply();
-        }
-        setContentView(buildScreen());
-        refreshAccount();
-        refreshFiles();
+        ui = new Ui(this);
+        images = new Images(this);
+        accounts = new Accounts(prefs);
+        File gameDir = new File(getFilesDir(), "game");
+        gameDir.mkdirs();
+        game = new GameFiles(gameDir);
+        catalog = new Catalog(getCacheDir(), prefs);
+        modsPage = new ModsPage(this);
+        settingsPage = new SettingsPage(this);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        rebuild();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         setBusy(false);
+        if (prefs.getBoolean("keepScreenOn", false)) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
         showCrashIfAny();
+        if (page == Page.SETTINGS) show(Page.SETTINGS);
     }
 
-    // ---------------------------------------------------------------- screen
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        rebuild();
+    }
 
-    private View buildScreen() {
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
+    @Override
+    public void onBackPressed() {
+        if (page != Page.PLAY) show(Page.PLAY);
+        else super.onBackPressed();
+    }
 
+    // ---------------------------------------------------------------- frame
+
+    boolean portrait() {
+        DisplayMetrics m = getResources().getDisplayMetrics();
+        return m.heightPixels > m.widthPixels;
+    }
+
+    /** A short landscape screen (a phone on its side): everything a little smaller. */
+    boolean compact() {
+        DisplayMetrics m = getResources().getDisplayMetrics();
+        return Math.min(m.heightPixels, m.widthPixels) / m.density < 520;
+    }
+
+    private void rebuild() {
+        dismissMenu();
+        root = new FrameLayout(this);
+        root.setBackgroundColor(0xFF0A0919);
         ImageView scene = new ImageView(this);
         scene.setImageResource(R.drawable.love_scene);
         scene.setScaleType(ImageView.ScaleType.CENTER_CROP);
         root.addView(scene, new FrameLayout.LayoutParams(-1, -1));
 
-        // The sidebar, as on the PC launcher.
-        ScrollView sideScroll = new ScrollView(this);
-        sideScroll.setBackgroundColor(PANEL);
-        LinearLayout side = new LinearLayout(this);
-        side.setOrientation(LinearLayout.VERTICAL);
-        side.setPadding(dp(22), dp(22), dp(22), dp(22));
-        sideScroll.addView(side, new ViewGroup.LayoutParams(-1, -2));
-        root.addView(sideScroll, new FrameLayout.LayoutParams(dp(300), -1, Gravity.START));
-
-        TextView title = text("Always and Forever", 24, Color.WHITE);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        side.addView(title);
-        TextView subtitle = text("\u2665 Love edition", 15, PURPLE_LIGHT);
-        subtitle.setPadding(0, dp(2), 0, dp(20));
-        side.addView(subtitle);
-
-        side.addView(label("ACCOUNT"));
-        accountBox = new LinearLayout(this);
-        accountBox.setOrientation(LinearLayout.VERTICAL);
-        side.addView(accountBox);
-
-        side.addView(spacer(18));
-        side.addView(label("GAME FILES"));
-        filesLine = text("", 14, Color.WHITE);
-        side.addView(filesLine);
-        importButton = button("Import game files", false);
-        importButton.setOnClickListener(v -> pickZip());
-        side.addView(importButton, buttonParams());
-
-        side.addView(spacer(14));
-        status = text("", 13, PURPLE_LIGHT);
-        side.addView(status);
-
-        // Welcome text and Play, over the scene.
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.VERTICAL);
-        head.addView(text("Welcome back", 15, PURPLE_LIGHT));
-        TextView ready = text("Ready to play?", 30, Color.WHITE);
-        ready.setTypeface(Typeface.DEFAULT_BOLD);
-        head.addView(ready);
-        FrameLayout.LayoutParams headParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        headParams.leftMargin = dp(330);
-        headParams.topMargin = dp(24);
-        root.addView(head, headParams);
-
-        playButton = button("PLAY", true);
-        playButton.setTextSize(26);
-        playButton.setTypeface(Typeface.DEFAULT_BOLD);
-        playButton.setOnClickListener(v -> play());
-        FrameLayout.LayoutParams playParams = new FrameLayout.LayoutParams(dp(220), dp(72), Gravity.BOTTOM | Gravity.END);
-        playParams.rightMargin = dp(36);
-        playParams.bottomMargin = dp(30);
-        root.addView(playButton, playParams);
-        return root;
-    }
-
-    private void refreshAccount() {
-        accountBox.removeAllViews();
-        String name = prefs.getString("name", null);
-        if (name != null && prefs.getString("accessToken", null) != null) {
-            TextView who = text(name, 18, Color.WHITE);
-            who.setTypeface(Typeface.DEFAULT_BOLD);
-            accountBox.addView(who);
-            accountBox.addView(text("\u25CF Ely.by", 13, 0xFF6EE7A0));
-            Button out = button("Sign out", false);
-            out.setOnClickListener(v -> signOut());
-            accountBox.addView(out, buttonParams());
-            return;
-        }
-        final EditText login = field("Ely.by username or email", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        final EditText password = field("Password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        final EditText code = field("Two-factor code", InputType.TYPE_CLASS_NUMBER);
-        code.setVisibility(View.GONE);
-        accountBox.addView(login, fieldParams());
-        accountBox.addView(password, fieldParams());
-        accountBox.addView(code, fieldParams());
-        Button in = button("Sign in with Ely.by", true);
-        in.setOnClickListener(v -> signIn(login, password, code));
-        accountBox.addView(in, buttonParams());
-    }
-
-    private void refreshFiles() {
-        File resources = resourcesDir();
-        if (resources != null) {
-            filesLine.setText("\u2713 Ready");
-            importButton.setText("Replace game files");
+        content = new FrameLayout(this);
+        if (portrait()) {
+            LinearLayout column = ui.column();
+            column.addView(topBar(), ui.fill());
+            column.addView(content, new LinearLayout.LayoutParams(-1, 0, 1f));
+            root.addView(column, new FrameLayout.LayoutParams(-1, -1));
         } else {
-            filesLine.setText("Not imported yet. Make them on your PC with export-game-files.ps1.");
-            importButton.setText("Import game files");
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.addView(sidebar(), new LinearLayout.LayoutParams(sideWidth(), -1));
+            row.addView(content, new LinearLayout.LayoutParams(0, -1, 1f));
+            root.addView(row, new FrameLayout.LayoutParams(-1, -1));
         }
+        setContentView(root);
+        show(page);
     }
 
-    // ---------------------------------------------------------------- Ely.by
+    private int sideWidth() {
+        DisplayMetrics m = getResources().getDisplayMetrics();
+        float widthDp = m.widthPixels / m.density;
+        return ui.dp(Math.max(190, Math.min(240, widthDp * 0.28f)));
+    }
 
-    private void signIn(EditText loginField, EditText passwordField, EditText codeField) {
-        final String login = loginField.getText().toString().trim();
-        String pass = passwordField.getText().toString();
-        final String code = codeField.getText().toString().trim();
-        if (login.isEmpty() || pass.isEmpty()) {
-            say("Enter your Ely.by login and password.");
+    private List<Page> pages() {
+        List<Page> out = new ArrayList<>();
+        for (Page p : Page.values()) out.add(p);
+        return out;
+    }
+
+    /** The PC sidebar: the name, the pages, then the player's card at its foot. */
+    private View sidebar() {
+        boolean compact = compact();
+        LinearLayout side = ui.column();
+        side.setBackgroundColor(Ui.PANEL_GLASS);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout top = ui.column();
+        scroll.addView(top, new ViewGroup.LayoutParams(-1, -2));
+        side.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        TextView name = ui.bold("Always and Forever", compact ? 22 : 28, Color.WHITE);
+        name.setLineSpacing(0, 0.95f);
+        name.setPadding(ui.dp(compact ? 22 : 30), ui.dp(compact ? 16 : 26), ui.dp(16), 0);
+        top.addView(name);
+        TextView edition = ui.text("\u2665 Love edition", compact ? 13 : 15, Ui.LAVENDER);
+        edition.setPadding(ui.dp(compact ? 22 : 30), ui.dp(6), 0, 0);
+        top.addView(edition);
+
+        LinearLayout nav = ui.column();
+        nav.setPadding(ui.dp(16), ui.dp(compact ? 18 : 40), ui.dp(16), ui.dp(8));
+        for (final Page p : pages()) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, ui.dp(compact ? 38 : 46));
+            lp.bottomMargin = ui.dp(compact ? 4 : 10);
+            nav.addView(navRow(p, compact), lp);
+        }
+        top.addView(nav, ui.fill());
+
+        side.addView(accountCard(compact, false), ui.margins(ui.fill(), 16, 8, 16, 16));
+        return side;
+    }
+
+    private View navRow(final Page p, boolean compact) {
+        boolean on = p == page;
+        FrameLayout frame = new FrameLayout(this);
+        LinearLayout row = ui.row();
+        row.setPadding(ui.dp(20), 0, ui.dp(12), 0);
+        row.addView(ui.navSquare());
+        TextView label = on ? ui.bold(p.title, compact ? 15 : 17, Color.WHITE) : ui.text(p.title, compact ? 15 : 17, Ui.NAV_TEXT);
+        row.addView(label);
+        frame.addView(row, new FrameLayout.LayoutParams(-1, -1));
+        if (on) {
+            frame.setBackground(Ui.round(Ui.PILL, ui.dp(10)));
+            View edge = new View(this);
+            edge.setBackground(Ui.round(Ui.PILL_EDGE, ui.dp(2)));
+            FrameLayout.LayoutParams ep = new FrameLayout.LayoutParams(ui.dp(4), -1, Gravity.START);
+            ep.topMargin = ui.dp(6);
+            ep.bottomMargin = ui.dp(6);
+            frame.addView(edge, ep);
+        } else {
+            frame.setBackground(ui.pressable(null, 0x14FFFFFF, 10));
+        }
+        frame.setClickable(true);
+        frame.setOnClickListener(v -> go(p));
+        return frame;
+    }
+
+    /** Portrait: the name and the player's card on top, the pages in a row under them. */
+    private View topBar() {
+        LinearLayout bar = ui.column();
+        bar.setBackgroundColor(Ui.PANEL_GLASS);
+        LinearLayout head = ui.row();
+        head.setPadding(ui.dp(18), ui.dp(14), ui.dp(12), ui.dp(6));
+        LinearLayout brand = ui.column();
+        brand.addView(ui.oneLine(ui.bold("Always and Forever", 22, Color.WHITE)));
+        brand.addView(ui.text("\u2665 Love edition", 13, Ui.LAVENDER));
+        head.addView(brand, ui.weight());
+        head.addView(accountCard(true, true), new LinearLayout.LayoutParams(ui.dp(170), ui.dp(60)));
+        bar.addView(head, ui.fill());
+
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout nav = ui.row();
+        nav.setPadding(ui.dp(12), ui.dp(4), ui.dp(12), ui.dp(10));
+        for (final Page p : pages()) {
+            boolean on = p == page;
+            TextView pill = on ? ui.bold(p.title, 15, Color.WHITE) : ui.text(p.title, 15, Ui.NAV_TEXT);
+            pill.setGravity(Gravity.CENTER);
+            pill.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8));
+            pill.setBackground(on ? ui.round(Ui.PILL, 10, Ui.PILL_EDGE) : ui.pressable(null, 0x14FFFFFF, 10));
+            pill.setOnClickListener(v -> go(p));
+            nav.addView(pill, ui.margins(ui.wrap(), 0, 0, 6, 0));
+        }
+        scroll.addView(nav);
+        bar.addView(scroll, ui.fill());
+        return bar;
+    }
+
+    void go(Page p) {
+        dismissMenu();
+        if (p == Page.SKINS) {
+            openUrl("https://ely.by/skins");
             return;
         }
-        if (codeField.getVisibility() == View.VISIBLE && !code.isEmpty()) {
-            pass = pass + ":" + code;
-        }
-        final String password = pass;
-        setBusy(true);
-        say("Signing in\u2026");
-        new Thread(() -> {
-            try {
-                JSONObject body = new JSONObject();
-                body.put("username", login);
-                body.put("password", password);
-                body.put("clientToken", prefs.getString("clientToken", ""));
-                body.put("requestUser", true);
-                Reply reply = post("authenticate", body);
-                if (reply.code == 200) {
-                    JSONObject json = new JSONObject(reply.body);
-                    saveSession(json);
-                    runOnUiThread(() -> {
-                        setBusy(false);
-                        say("Signed in.");
-                        refreshAccount();
-                    });
-                    return;
-                }
-                String message = errorMessage(reply);
-                boolean twoFactor = message.toLowerCase().contains("two factor");
-                runOnUiThread(() -> {
-                    setBusy(false);
-                    if (twoFactor) {
-                        codeField.setVisibility(View.VISIBLE);
-                        codeField.requestFocus();
-                        say("Enter the code from your authenticator app, then sign in again.");
-                    } else {
-                        say(message);
-                    }
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    setBusy(false);
-                    say("Couldn't reach Ely.by: " + e.getMessage());
-                });
-            }
-        }).start();
+        page = p;
+        rebuild();
     }
 
-    private void saveSession(JSONObject json) throws Exception {
-        JSONObject profile = json.getJSONObject("selectedProfile");
-        prefs.edit()
-                .putString("accessToken", json.getString("accessToken"))
-                .putString("clientToken", json.optString("clientToken", prefs.getString("clientToken", "")))
-                .putString("name", profile.getString("name"))
-                .putString("uuid", profile.getString("id"))
-                .apply();
-    }
-
-    private void signOut() {
-        final String token = prefs.getString("accessToken", null);
-        final String client = prefs.getString("clientToken", "");
-        prefs.edit().remove("accessToken").remove("name").remove("uuid").apply();
-        refreshAccount();
-        say("Signed out.");
-        if (token == null) return;
-        new Thread(() -> {
-            try {
-                JSONObject body = new JSONObject();
-                body.put("accessToken", token);
-                body.put("clientToken", client);
-                post("invalidate", body);
-            } catch (Exception ignored) {
-            }
-        }).start();
-    }
-
-    /** Renews the sign-in. Returns null when it may play, or why not. */
-    private String renew() {
+    void openUrl(String url) {
         try {
-            JSONObject body = new JSONObject();
-            body.put("accessToken", prefs.getString("accessToken", ""));
-            body.put("clientToken", prefs.getString("clientToken", ""));
-            body.put("requestUser", true);
-            Reply reply = post("refresh", body);
-            if (reply.code == 200) {
-                JSONObject json = new JSONObject(reply.body);
-                if (!json.has("selectedProfile")) {
-                    json.put("selectedProfile", new JSONObject()
-                            .put("name", prefs.getString("name", ""))
-                            .put("id", prefs.getString("uuid", "")));
-                }
-                saveSession(json);
-                return null;
-            }
-            if (reply.code == 401 || reply.code == 403) {
-                prefs.edit().remove("accessToken").apply();
-                return "Your Ely.by sign-in ran out. Sign in again.";
-            }
-            return null; // Ely.by is having a moment: play with the token we have.
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (Exception e) {
-            return null; // Offline: the token we have still works for single player.
+            toast("No browser to open " + url);
         }
     }
 
-    private static final class Reply {
-        final int code;
-        final String body;
-
-        Reply(int code, String body) {
-            this.code = code;
-            this.body = body;
+    /** Shows a page in the content area. */
+    void show(Page p) {
+        page = p;
+        content.removeAllViews();
+        status = null;
+        playButton = null;
+        if (p == Page.PLAY) {
+            content.addView(playPage(), new FrameLayout.LayoutParams(-1, -1));
+            return;
         }
+        View body;
+        switch (p) {
+            case VERSIONS: body = new VersionsPage(this).build(); break;
+            case MODS: body = modsPage.build(); break;
+            case SERVERS: body = new ServersPage(this).build(); break;
+            default: body = settingsPage.build(); break;
+        }
+        content.addView(plate(p.title, body), new FrameLayout.LayoutParams(-1, -1));
     }
 
-    private Reply post(String endpoint, JSONObject body) throws IOException {
-        HttpURLConnection http = (HttpURLConnection) new URL(AUTH + endpoint).openConnection();
-        http.setConnectTimeout(15000);
-        http.setReadTimeout(20000);
-        http.setRequestMethod("POST");
-        http.setDoOutput(true);
-        http.setRequestProperty("Content-Type", "application/json");
-        try (OutputStream out = http.getOutputStream()) {
-            out.write(body.toString().getBytes(StandardCharsets.UTF_8));
-        }
-        int code = http.getResponseCode();
-        InputStream in = code >= 400 ? http.getErrorStream() : http.getInputStream();
-        String text = in == null ? "" : readAll(in);
-        http.disconnect();
-        return new Reply(code, text);
-    }
-
-    private static String errorMessage(Reply reply) {
-        try {
-            JSONObject json = new JSONObject(reply.body);
-            String message = json.optString("errorMessage", "");
-            if (!message.isEmpty()) return message;
-        } catch (Exception ignored) {
-        }
-        return "Ely.by said no (" + reply.code + ").";
+    /** The other pages: their title over a dark glass plate on the scene. */
+    private View plate(String title, View body) {
+        boolean compact = compact() || portrait();
+        LinearLayout column = ui.column();
+        int pad = ui.dp(compact ? 14 : 28);
+        column.setPadding(pad, ui.dp(compact ? 12 : 30), pad, pad);
+        TextView head = ui.bold(title, compact ? 24 : 32, Color.WHITE);
+        column.addView(head);
+        FrameLayout plate = new FrameLayout(this);
+        plate.setBackground(ui.round(Ui.PLATE, 16, Ui.ROW_EDGE));
+        plate.setPadding(ui.dp(compact ? 12 : 20), ui.dp(compact ? 10 : 16), ui.dp(compact ? 12 : 20), ui.dp(compact ? 10 : 16));
+        plate.addView(body, new FrameLayout.LayoutParams(-1, -1));
+        column.addView(plate, ui.margins(new LinearLayout.LayoutParams(-1, 0, 1f), 0, compact ? 8 : 16, 0, 0));
+        return column;
     }
 
     // ---------------------------------------------------------------- Play
 
-    private void play() {
+    private View playPage() {
+        boolean compact = compact() || portrait();
+        FrameLayout frame = new FrameLayout(this);
+        int left = ui.dp(compact ? 22 : 50);
+
+        LinearLayout head = ui.column();
+        head.setPadding(left, ui.dp(compact ? 16 : 40), ui.dp(20), 0);
+        head.addView(ui.text("Welcome back", compact ? 14 : 16, Ui.LAVENDER));
+        TextView ready = ui.bold("Ready to play?", compact ? 28 : 36, Color.WHITE);
+        ready.setPadding(0, ui.dp(4), 0, 0);
+        head.addView(ready);
+        status = ui.text(lastSaid, 14, Color.WHITE);
+        status.setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8));
+        status.setBackground(ui.round(0xB31C1030, 10, Ui.ROW_EDGE));
+        status.setVisibility(lastSaid.isEmpty() ? View.GONE : View.VISIBLE);
+        head.addView(status, ui.margins(ui.wrap(), 0, 12, 0, 0));
+        String need = needs();
+        if (need != null) {
+            TextView notice = ui.text(need, 14, Ui.WARN);
+            notice.setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8));
+            notice.setBackground(ui.round(0xB31C1030, 10, 0x55FBBF24));
+            notice.setOnClickListener(v -> {
+                if (accounts.active() == null || accounts.active().needsSignIn) signInDialog(accounts.active());
+                else go(Page.VERSIONS);
+            });
+            head.addView(notice, ui.margins(ui.wrap(), 0, 12, 0, 0));
+        }
+        frame.addView(head, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+
+        // The bottom row: the instance picker and PLAY.
+        DisplayMetrics m = getResources().getDisplayMetrics();
+        int contentWidth = m.widthPixels - (portrait() ? 0 : sideWidth());
+        int gap = ui.dp(compact ? 12 : 20);
+        int half = (contentWidth - 2 * left - gap) / 2;
+        int pickerWidth = Math.min(ui.dp(310), half);
+        int playWidth = Math.min(ui.dp(260), half);
+        int height = ui.dp(compact ? 58 : 64);
+
+        LinearLayout bar = ui.row();
+        bar.addView(picker(), new LinearLayout.LayoutParams(pickerWidth, height));
+        playButton = ui.playButton("PLAY");
+        playButton.setOnClickListener(v -> play(null, null));
+        playButton.setEnabled(!busy);
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(playWidth, height + ui.dp(8));
+        pp.leftMargin = gap;
+        bar.addView(playButton, pp);
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
+        bp.leftMargin = left;
+        bp.bottomMargin = ui.dp(compact ? 18 : 36);
+        frame.addView(bar, bp);
+        return frame;
+    }
+
+    /** What Play still waits for, or null. */
+    private String needs() {
+        Accounts.Account a = accounts.active();
+        if (a == null) return "Sign in with Ely.by to play. Tap here.";
+        if (a.needsSignIn) return a.name + "'s sign-in ran out. Tap to sign in again.";
+        if (resourcesDir() == null) return "Import the game files first (Versions). Tap here.";
+        return null;
+    }
+
+    /** The PC picker: the instance's name and version; its list opens above it. */
+    private View picker() {
+        final LinearLayout picker = ui.row();
+        picker.setPadding(ui.dp(20), 0, ui.dp(18), 0);
+        picker.setBackground(ui.ripple(ui.round(0x1FFFFFFF, 12, Ui.ROW_EDGE), 12));
+        LinearLayout text = ui.column();
+        text.addView(ui.oneLine(ui.bold("Horizon Ely", 17, Color.WHITE)));
+        String version = gameVersion();
+        text.addView(ui.oneLine(ui.text(version == null ? "Latest build" : version, 13, Ui.SUB_TEXT)));
+        picker.addView(text, ui.weight());
+        picker.addView(ui.text("\u25BC", 13, Color.WHITE));
+        picker.setOnClickListener(v -> {
+            LinearLayout list = menuColumn();
+            LinearLayout chosen = menuRow("Horizon Ely", version == null ? "Latest build" : version, true);
+            chosen.setBackground(Ui.round(Ui.PILL, ui.dp(8)));
+            chosen.setOnClickListener(x -> dismissMenu());
+            list.addView(chosen, new LinearLayout.LayoutParams(-1, ui.dp(48)));
+            LinearLayout edit = menuRow("Edit this instance\u2026", null, false);
+            ((TextView) ((LinearLayout) edit.getChildAt(0)).getChildAt(0)).setTextColor(Ui.LAVENDER);
+            edit.setOnClickListener(x -> go(Page.VERSIONS));
+            list.addView(edit, new LinearLayout.LayoutParams(-1, ui.dp(42)));
+            showMenuAbove(picker, list, picker.getWidth());
+        });
+        return picker;
+    }
+
+    // ---------------------------------------------------------------- the account card
+
+    /** The player's card: their face, name and "Ely.by". Signed out it signs in; else it opens the menu. */
+    private View accountCard(boolean compact, boolean small) {
+        final Accounts.Account a = accounts.active();
+        final LinearLayout card = ui.row();
+        card.setPadding(ui.dp(small ? 8 : 14), 0, ui.dp(10), 0);
+        card.setMinimumHeight(ui.dp(small ? 56 : (compact ? 70 : 86)));
+        card.setBackground(ui.ripple(ui.round(Ui.CARD, small ? 12 : 14, Ui.ROW_EDGE), 14));
+        int face = ui.dp(small ? 38 : (compact ? 40 : 48));
+        ImageView picture = new ImageView(this);
+        picture.setScaleType(ImageView.ScaleType.FIT_XY);
+        picture.setBackground(Ui.round(0x33000000, ui.dp(4)));
+        picture.setClipToOutline(true);
+        if (a != null) images.face(picture, a.name, 64);
+        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(face, face);
+        fp.rightMargin = ui.dp(small ? 10 : 14);
+        card.addView(picture, fp);
+        LinearLayout text = ui.column();
+        text.addView(ui.oneLine(ui.bold(a == null ? "Sign in" : a.name, small ? 15 : 18, Color.WHITE)));
+        LinearLayout line = ui.row();
+        line.addView(ui.dot(a == null ? Ui.OFFLINE : (a.needsSignIn ? Ui.WARN : Ui.ONLINE), 9));
+        line.addView(ui.text("Ely.by", small ? 12 : 14, Ui.LAVENDER));
+        text.addView(line);
+        card.addView(text, ui.weight());
+        card.setOnClickListener(v -> {
+            if (a == null) signInDialog(null);
+            else accountMenu(card);
+        });
+        return card;
+    }
+
+    /** Who can play, above the card: pick one, sign in with another, or manage them in Settings. */
+    private void accountMenu(View anchor) {
+        LinearLayout list = menuColumn();
+        Accounts.Account now = accounts.active();
+        for (final Accounts.Account a : accounts.list()) {
+            boolean chosen = now != null && now.uuid.equals(a.uuid);
+            LinearLayout row = menuRow(a.name, a.needsSignIn ? "Sign in again" : "Ely.by", chosen);
+            if (a.needsSignIn) {
+                ((TextView) ((LinearLayout) row.getChildAt(0)).getChildAt(1)).setTextColor(Ui.WARN);
+            }
+            row.setOnClickListener(v -> {
+                dismissMenu();
+                accounts.setActive(a.uuid);
+                if (a.needsSignIn) signInDialog(a);
+                rebuild();
+            });
+            list.addView(row, new LinearLayout.LayoutParams(-1, ui.dp(48)));
+        }
+        LinearLayout add = menuRow("Sign in with Ely.by", null, false);
+        add.setOnClickListener(v -> {
+            dismissMenu();
+            signInDialog(null);
+        });
+        list.addView(add, new LinearLayout.LayoutParams(-1, ui.dp(42)));
+        LinearLayout manage = menuRow("Manage accounts", null, false);
+        manage.setOnClickListener(v -> go(Page.SETTINGS));
+        list.addView(manage, new LinearLayout.LayoutParams(-1, ui.dp(42)));
+        showMenuAbove(anchor, list, Math.max(anchor.getWidth(), ui.dp(220)));
+    }
+
+    LinearLayout menuColumn() {
+        LinearLayout list = ui.column();
+        list.setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6));
+        list.setBackground(ui.round(Ui.MENU, 12, 0x26FFFFFF));
+        return list;
+    }
+
+    LinearLayout menuRow(String title, String sub, boolean tick) {
+        LinearLayout row = ui.row();
+        row.setPadding(ui.dp(12), 0, ui.dp(12), 0);
+        row.setBackground(ui.pressable(null, 0x17FFFFFF, 8));
+        LinearLayout text = ui.column();
+        TextView t = ui.oneLine(sub == null ? ui.text(title, 14, Color.WHITE) : ui.bold(title, 15, Color.WHITE));
+        text.addView(t);
+        if (sub != null) text.addView(ui.oneLine(ui.text(sub, 12, Ui.LAVENDER)));
+        row.addView(text, ui.weight());
+        if (tick) row.addView(ui.bold("\u2713", 15, Ui.PILL_EDGE));
+        return row;
+    }
+
+    private void showMenuAbove(View anchor, View list, int width) {
+        dismissMenu();
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        menu = new PopupWindow(scroll, width, ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        menu.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        menu.setOutsideTouchable(true);
+        menu.setElevation(ui.dp(8));
+        scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int[] at = new int[2];
+        anchor.getLocationInWindow(at);
+        int h = Math.min(scroll.getMeasuredHeight(), Math.max(ui.dp(120), at[1] - ui.dp(16)));
+        menu.setHeight(h);
+        if (at[1] - h - ui.dp(8) > 0) {
+            menu.showAtLocation(root, Gravity.TOP | Gravity.START, at[0], at[1] - h - ui.dp(8));
+        } else {
+            menu.showAsDropDown(anchor, 0, ui.dp(6));
+        }
+    }
+
+    void dismissMenu() {
+        if (menu != null) menu.dismiss();
+        menu = null;
+    }
+
+    // ---------------------------------------------------------------- Ely.by sign-in
+
+    /** Signs an account in (a new one, or `again` whose sign-in ran out). Two-factor aware. */
+    void signInDialog(final Accounts.Account again) {
+        dismissMenu();
+        LinearLayout box = ui.column();
+        box.setPadding(ui.dp(20), ui.dp(16), ui.dp(20), ui.dp(8));
+        box.setBackgroundColor(Ui.MENU);
+        TextView title = ui.bold(again != null ? "Sign in again" : "Sign in with Ely.by", 20, Color.WHITE);
+        box.addView(title);
+        box.addView(ui.text("Your Ely.by username or email and password.", 13, Ui.LAVENDER), ui.margins(ui.fill(), 0, 4, 0, 10));
+        final EditText login = ui.field("Ely.by username or email", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        if (again != null) login.setText(again.login.isEmpty() ? again.name : again.login);
+        final EditText password = ui.field("Password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        final EditText code = ui.field("Two-factor code", InputType.TYPE_CLASS_NUMBER);
+        code.setVisibility(View.GONE);
+        box.addView(login, ui.margins(ui.fill(), 0, 0, 0, 8));
+        box.addView(password, ui.margins(ui.fill(), 0, 0, 0, 8));
+        box.addView(code, ui.margins(ui.fill(), 0, 0, 0, 8));
+        final TextView note = ui.text("", 13, Ui.WARN);
+        box.addView(note);
+        LinearLayout buttons = ui.row();
+        buttons.setGravity(Gravity.END);
+        Button cancel = ui.button("Cancel", Ui.Kind.PLAIN);
+        final Button go = ui.button("Sign in", Ui.Kind.PRIMARY);
+        buttons.addView(cancel, ui.margins(ui.wrap(), 0, 0, 8, 0));
+        buttons.addView(go);
+        box.addView(buttons, ui.margins(ui.fill(), 0, 12, 0, 8));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        final AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_NoActionBar)
+                .setView(scroll).create();
+        dialog.getWindow().setBackgroundDrawable(ui.round(Ui.MENU, 16, 0x26FFFFFF));
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        go.setOnClickListener(v -> {
+            final String l = login.getText().toString().trim();
+            final String p = password.getText().toString();
+            final String c = code.getVisibility() == View.VISIBLE ? code.getText().toString().trim() : "";
+            if (l.isEmpty() || p.isEmpty()) {
+                note.setText("Enter your Ely.by login and password.");
+                return;
+            }
+            go.setEnabled(false);
+            note.setTextColor(Ui.LAVENDER);
+            note.setText("Asking Ely.by\u2026");
+            new Thread(() -> {
+                final Accounts.Result r = accounts.signIn(l, p, c);
+                runOnUiThread(() -> {
+                    go.setEnabled(true);
+                    if (r.account != null) {
+                        dialog.dismiss();
+                        if (again != null && !again.uuid.equals(r.account.uuid)) {
+                            // Signed in as someone else: the old entry stays as it was.
+                            toast("Signed in as " + r.account.name + ".");
+                        } else {
+                            toast("Signed in as " + r.account.name + ".");
+                        }
+                        rebuild();
+                        return;
+                    }
+                    note.setTextColor(Ui.WARN);
+                    note.setText(r.error);
+                    if (r.needsCode) {
+                        code.setVisibility(View.VISIBLE);
+                        code.requestFocus();
+                    }
+                });
+            }).start();
+        });
+        dialog.show();
+    }
+
+    // ---------------------------------------------------------------- Play
+
+    /**
+     * Starts the game as the active account; `server` joins that server at start, `world` opens
+     * that world of saves/ (the game's --server and --quickPlaySingleplayer).
+     */
+    void play(final String server, final String world) {
         if (busy) return;
-        if (prefs.getString("accessToken", null) == null) {
-            say("Sign in with Ely.by first.");
+        final Accounts.Account account = accounts.active();
+        if (account == null) {
+            signInDialog(null);
+            return;
+        }
+        if (account.needsSignIn) {
+            signInDialog(account);
             return;
         }
         final File resources = resourcesDir();
         if (resources == null) {
-            say("Import the game files first.");
+            say("Import the game files first: Versions > Import game files.");
             return;
         }
         setBusy(true);
         say("Getting ready\u2026");
         new Thread(() -> {
-            String problem = renew();
+            final String problem = accounts.refresh(account);
             if (problem != null) {
                 runOnUiThread(() -> {
                     setBusy(false);
                     say(problem);
-                    refreshAccount();
+                    rebuild();
+                    signInDialog(account);
                 });
                 return;
             }
             try {
                 File session = new File(getFilesDir(), "session.json");
                 JSONObject json = new JSONObject();
-                json.put("name", prefs.getString("name", ""));
-                json.put("uuid", prefs.getString("uuid", ""));
-                json.put("access_token", prefs.getString("accessToken", ""));
+                json.put("name", account.name);
+                json.put("uuid", account.uuid);
+                json.put("access_token", account.accessToken);
                 json.put("user_type", "mojang");
                 writeText(session, json.toString());
-                File game = new File(getFilesDir(), "game");
-                game.mkdirs();
-                String args = "--resources\n" + resources.getAbsolutePath() + "\n"
-                        + "--game-dir\n" + game.getAbsolutePath() + "\n"
-                        + "--session-file\n" + session.getAbsolutePath() + "\n"
-                        + "--fullscreen\n";
-                writeText(new File(getFilesDir(), "launch-args.txt"), args);
+                StringBuilder args = new StringBuilder();
+                args.append("--resources\n").append(resources.getAbsolutePath()).append('\n')
+                        .append("--game-dir\n").append(game.dir.getAbsolutePath()).append('\n')
+                        .append("--session-file\n").append(session.getAbsolutePath()).append('\n')
+                        .append("--fullscreen\n");
+                int distance = prefs.getInt("renderDistance", 0);
+                if (distance >= 2) args.append("--render-distance\n").append(distance).append('\n');
+                if (server != null && !server.isEmpty()) args.append("--server\n").append(server).append('\n');
+                else if (world != null && !world.isEmpty()) args.append("--quickPlaySingleplayer\n").append(world).append('\n');
+                for (String extra : splitArgs(prefs.getString("gameArgs", ""))) args.append(extra).append('\n');
+                writeText(new File(getFilesDir(), "launch-args.txt"), args.toString());
                 runOnUiThread(() -> {
                     say("");
                     startActivity(new Intent(this, GameActivity.class));
@@ -385,6 +658,27 @@ public class LauncherActivity extends Activity {
         }).start();
     }
 
+    /** Extra game arguments as the PC launcher reads them: spaces split, quotes group. */
+    static List<String> splitArgs(String text) {
+        List<String> out = new ArrayList<>();
+        StringBuilder word = new StringBuilder();
+        boolean quoted = false, any = false;
+        for (char c : text.toCharArray()) {
+            if (c == '"') {
+                quoted = !quoted;
+                any = true;
+            } else if (Character.isWhitespace(c) && !quoted) {
+                if (any || word.length() > 0) out.add(word.toString());
+                word.setLength(0);
+                any = false;
+            } else {
+                word.append(c);
+            }
+        }
+        if (any || word.length() > 0) out.add(word.toString());
+        return out;
+    }
+
     private void showCrashIfAny() {
         final File crash = new File(getFilesDir(), "crash.txt");
         File log = new File(getFilesDir(), "last-run.log");
@@ -394,26 +688,28 @@ public class LauncherActivity extends Activity {
         if (tail.length() > 4000) tail = tail.substring(tail.length() - 4000);
         crash.delete();
         final String report = text + "\n\n--- last-run.log (end) ---\n" + tail;
-        TextView body = text(report.length() > 6000 ? report.substring(0, 6000) : report, 12, Color.WHITE);
+        TextView body = ui.text(report.length() > 6000 ? report.substring(0, 6000) : report, 12, Color.WHITE);
         body.setTextIsSelectable(true);
-        body.setPadding(dp(16), dp(8), dp(16), dp(8));
+        body.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8));
         ScrollView scroll = new ScrollView(this);
         scroll.addView(body);
         new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                 .setTitle("The game closed with an error")
                 .setView(scroll)
-                .setPositiveButton("Copy", (d, w) -> {
-                    ClipboardManager clip = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                    clip.setPrimaryClip(ClipData.newPlainText("Always and Forever error", report));
-                    Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
-                })
+                .setPositiveButton("Copy", (d, w) -> copy("Always and Forever error", report))
                 .setNegativeButton("Close", null)
                 .show();
     }
 
+    void copy(String label, String text) {
+        ClipboardManager clip = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        clip.setPrimaryClip(ClipData.newPlainText(label, text));
+        toast("Copied");
+    }
+
     // ---------------------------------------------------------------- game files
 
-    private void pickZip() {
+    void pickZip() {
         if (busy) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -476,13 +772,15 @@ public class LauncherActivity extends Activity {
                 if (!staging.renameTo(target)) throw new IOException("couldn't move the files into place");
                 String relative = manifest.getParentFile().getCanonicalPath()
                         .substring(staging.getCanonicalPath().length());
-                prefs.edit().putString("resourcesRelative", relative).apply();
+                prefs.edit().putString("resourcesRelative", relative)
+                        .putLong("importedAt", System.currentTimeMillis())
+                        .putInt("importedFiles", count).apply();
                 final int total = count;
                 runOnUiThread(() -> {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     setBusy(false);
                     say("Imported " + total + " files.");
-                    refreshFiles();
+                    if (page == Page.VERSIONS) show(Page.VERSIONS);
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
@@ -495,12 +793,39 @@ public class LauncherActivity extends Activity {
     }
 
     /** The folder holding horizon-resources.json, or null before an import. */
-    private File resourcesDir() {
+    File resourcesDir() {
         File base = new File(getFilesDir(), "resources");
         String relative = prefs.getString("resourcesRelative", null);
         if (relative == null) return null;
         File dir = new File(base.getAbsolutePath() + relative);
         return new File(dir, "horizon-resources.json").isFile() ? dir : null;
+    }
+
+    /** The Minecraft version the imported files were prepared from, when the manifest says. */
+    String gameVersion() {
+        File dir = resourcesDir();
+        if (dir == null) return null;
+        String cached = prefs.getString("gameVersionFor:" + prefs.getLong("importedAt", 0), null);
+        if (cached != null) return cached.isEmpty() ? null : cached;
+        String version = "";
+        try {
+            File manifest = new File(dir, "horizon-resources.json");
+            if (manifest.length() < 8 * 1024 * 1024) {
+                JSONObject json = new JSONObject(readFileQuiet(manifest));
+                JSONObject origin = json.optJSONObject("origin");
+                if (origin != null) version = origin.optString("minecraft", "");
+                if (version.isEmpty()) version = json.optString("minecraft", json.optString("version", ""));
+            }
+        } catch (Exception ignored) {
+        }
+        if (version.isEmpty()) version = dir.getName();
+        prefs.edit().putString("gameVersionFor:" + prefs.getLong("importedAt", 0), version).apply();
+        return version.isEmpty() ? null : version;
+    }
+
+    void removeGameFiles() {
+        deleteTree(new File(getFilesDir(), "resources"));
+        prefs.edit().remove("resourcesRelative").remove("importedAt").remove("importedFiles").apply();
     }
 
     private static File findManifest(File dir, int depth) {
@@ -520,114 +845,54 @@ public class LauncherActivity extends Activity {
 
     // ---------------------------------------------------------------- helpers
 
-    private void setBusy(boolean value) {
+    void setBusy(boolean value) {
         busy = value;
         if (playButton != null) playButton.setEnabled(!value);
-        if (importButton != null) importButton.setEnabled(!value);
     }
 
-    private void say(String message) {
-        status.setText(message);
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private TextView text(String value, int sp, int color) {
-        TextView view = new TextView(this);
-        view.setText(value);
-        view.setTextSize(sp);
-        view.setTextColor(color);
-        return view;
-    }
-
-    private TextView label(String value) {
-        TextView view = text(value, 11, 0xFF9C8FB8);
-        view.setLetterSpacing(0.12f);
-        view.setPadding(0, 0, 0, dp(6));
-        return view;
-    }
-
-    private View spacer(int height) {
-        View view = new View(this);
-        view.setLayoutParams(new LinearLayout.LayoutParams(1, dp(height)));
-        return view;
-    }
-
-    private Button button(String value, boolean primary) {
-        Button view = new Button(this);
-        view.setText(value);
-        view.setAllCaps(false);
-        view.setTextColor(Color.WHITE);
-        GradientDrawable shape = new GradientDrawable();
-        shape.setCornerRadius(dp(14));
-        if (primary) {
-            shape.setColors(new int[]{0xFFA05CFF, PURPLE});
-            shape.setOrientation(GradientDrawable.Orientation.TOP_BOTTOM);
-        } else {
-            shape.setColor(0x33FFFFFF);
-            shape.setStroke(dp(1), 0x55C9A2FF);
+    /** A line for the player: under "Ready to play?" on Play, a toast elsewhere. */
+    void say(String message) {
+        lastSaid = message == null ? "" : message;
+        if (status != null) {
+            status.setText(lastSaid);
+            status.setVisibility(lastSaid.isEmpty() ? View.GONE : View.VISIBLE);
+        } else if (!lastSaid.isEmpty()) {
+            toast(lastSaid);
         }
-        view.setBackground(shape);
-        return view;
     }
 
-    private EditText field(String hint, int type) {
-        EditText view = new EditText(this);
-        view.setHint(hint);
-        view.setHintTextColor(0x99FFFFFF);
-        view.setTextColor(Color.WHITE);
-        view.setTextSize(15);
-        view.setSingleLine(true);
-        view.setInputType(type);
-        GradientDrawable shape = new GradientDrawable();
-        shape.setCornerRadius(dp(10));
-        shape.setColor(0x26FFFFFF);
-        view.setBackground(shape);
-        view.setPadding(dp(12), dp(10), dp(12), dp(10));
-        return view;
+    void toast(String message) {
+        Toast.makeText(this, message, message.length() > 60 ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT).show();
     }
 
-    private LinearLayout.LayoutParams fieldParams() {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.bottomMargin = dp(8);
-        return params;
+    void hideKeyboard(View v) {
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
     }
 
-    private LinearLayout.LayoutParams buttonParams() {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(46));
-        params.topMargin = dp(6);
-        return params;
+    void confirm(String title, String message, String yes, Runnable then) {
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(title).setMessage(message)
+                .setPositiveButton(yes, (d, w) -> then.run())
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
-    private static String readAll(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buffer = new byte[8192];
-        int n;
-        while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
-        in.close();
-        return new String(out.toByteArray(), StandardCharsets.UTF_8);
-    }
-
-    private static String readFileQuiet(File file) {
+    static String readFileQuiet(File file) {
         try (InputStream in = new java.io.FileInputStream(file)) {
-            return readAll(in);
+            return Net.readAll(in);
         } catch (IOException e) {
             return "";
         }
     }
 
-    private static void writeText(File file, String text) throws IOException {
+    static void writeText(File file, String text) throws IOException {
         try (OutputStream out = new FileOutputStream(file)) {
-            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
     }
 
-    private static void deleteTree(File file) {
-        if (!file.exists()) return;
-        File[] children = file.listFiles();
-        if (children != null) for (File child : children) deleteTree(child);
-        file.delete();
+    static void deleteTree(File file) {
+        GameFiles.deleteTree(file);
     }
 }

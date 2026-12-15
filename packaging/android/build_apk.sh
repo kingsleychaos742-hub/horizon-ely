@@ -41,7 +41,7 @@ echo "== resources and manifest"
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
   --java "$OUT/gen" "$OUT/res.zip"
 
-echo "== the launcher screen (Java)"
+echo "== the launcher screen (Java: every class in packaging/android/java, framework only)"
 javac -nowarn -source 8 -target 8 -encoding UTF-8 -classpath "$PLATFORM" -d "$OUT/classes" \
   $(find "$OUT/gen" "$PKG/java" -name '*.java')
 "$BT/d8" --release --min-api 28 --lib "$PLATFORM" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')

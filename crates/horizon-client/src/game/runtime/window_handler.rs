@@ -599,6 +599,9 @@ impl Game<'_> {
 impl ApplicationHandler for Game<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            // Android: back from the background, the same window with a new native surface.
+            #[cfg(target_os = "android")]
+            self.android_window_resumed();
             return;
         }
         debug_keys::warm_debug_cpu();
@@ -660,6 +663,18 @@ impl ApplicationHandler for Game<'_> {
         self.previous = Instant::now();
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Android: fingers drive the touch controls in the world and the pointer in menus
+        // (game/interface/android_touch.rs).
+        #[cfg(target_os = "android")]
+        if let WindowEvent::Touch(touch) = &event {
+            if self.window.as_ref().is_some_and(|w| w.id() == id) {
+                self.android_touch(event_loop, id, *touch);
+            }
+            return;
+        }
+        // Android: the phone's Back key is Escape.
+        #[cfg(target_os = "android")]
+        let event = android_touch::android_back_as_escape(event);
         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()
             && !self.unclaimed_window
@@ -753,6 +768,12 @@ impl ApplicationHandler for Game<'_> {
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.idle(event_loop);
+    }
+    /// Android took the window away (the app went to the background, the screen went off): its
+    /// surface goes now, while the native window still exists, and the touch controls let go.
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        self.android_window_suspended();
     }
     /// The application is ending. On macOS, Quit (Cmd+Q) ends it through
     /// applicationWillTerminate without a CloseRequested; vanilla's GLFW

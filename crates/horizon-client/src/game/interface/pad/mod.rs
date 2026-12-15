@@ -459,6 +459,11 @@ impl Game<'_> {
         self.ui.options.pad_glyphs = Glyphs::of(&self.settings.controller, self.pad.style);
         self.ui.options.pad_driving = self.pad.in_use && self.pad_focus_mode();
         let mut state = hardware.merge(&self.pad.injected);
+        // Android: the touch controls play a controller too (game/interface/android_touch.rs).
+        #[cfg(target_os = "android")]
+        {
+            state = state.merge(&self.android_touch_pad());
+        }
         for button in std::mem::take(&mut self.pad.taps) {
             self.pad.injected.set(button, false);
         }

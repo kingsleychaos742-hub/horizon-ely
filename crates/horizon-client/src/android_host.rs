@@ -23,6 +23,23 @@ pub fn app() -> Option<winit::platform::android::activity::AndroidApp> {
     APP.get().cloned()
 }
 
+/// A progress line in the phone's `last-run.log` (crates/horizon-android sends standard error
+/// there): what the start reached, with the seconds since the process started, flushed at once
+/// so a crash or a kill right after still leaves it. Nothing elsewhere: the desktop has its log.
+pub fn progress(line: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::io::Write;
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let since = START.get_or_init(std::time::Instant::now).elapsed();
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "[{:>8.3}s] Always and Forever: {line}", since.as_secs_f64());
+        let _ = err.flush();
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = line;
+}
+
 /// The event loop for a window: on Android it is built on the activity, elsewhere it is
 /// `EventLoop::new()`.
 pub fn new_event_loop() -> Result<EventLoop<()>, EventLoopError> {
@@ -30,10 +47,19 @@ pub fn new_event_loop() -> Result<EventLoop<()>, EventLoopError> {
     {
         use winit::platform::android::EventLoopBuilderExtAndroid;
         let mut builder = EventLoop::builder();
-        if let Some(app) = app() {
-            builder.with_android_app(app);
+        match app() {
+            Some(app) => {
+                builder.with_android_app(app);
+            }
+            None => progress("no activity was handed over: the event loop has no window"),
         }
-        builder.build()
+        progress("event loop: building on the activity's thread");
+        let built = builder.build();
+        if let Err(e) = &built {
+            // winit makes one event loop a process: a second one fails here.
+            progress(&format!("event loop: could not be built: {e}"));
+        }
+        built
     }
     #[cfg(not(target_os = "android"))]
     {
