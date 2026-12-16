@@ -170,10 +170,21 @@ pub fn fetch_services_key_sets(discovery: &str) -> Result<ServicesKeySets, &'sta
         .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
         .build();
     let get = |url: &str| agent.get(url).call().ok()?.into_string().ok();
-    let doc = get(discovery)
-        .and_then(|d| json::parse(&d, true).ok())
-        .ok_or(FAILED)?;
+    // Ely.by's built-in document and keys are answered here: `ely:` is no URL to fetch, and
+    // without its key no other player's `textures` property ever verifies.
+    let doc = match horizon_core::ely::builtin_discovery(discovery) {
+        Some(d) => Some(d.to_owned()),
+        None => get(discovery),
+    }
+    .and_then(|d| json::parse(&d, true).ok())
+    .ok_or(FAILED)?;
     let url = endpoint(&doc, "authentication", "getPublicKeys").ok_or(FAILED)?;
+    if horizon_core::ely::is_builtin_public_keys(&url) {
+        let meta = get(horizon_core::ely::AUTHLIB_INJECTOR_META);
+        // A malformed fetched key must not cost the built-in one.
+        return services_key_sets(&horizon_core::ely::public_keys_answer(meta.as_deref()))
+            .or_else(|_| services_key_sets(&horizon_core::ely::public_keys_answer(None)));
+    }
     services_key_sets(&get(&url).ok_or(FAILED)?)
 }
 
@@ -350,6 +361,50 @@ mod tests {
         // Nobody by that name is an answer: not tried again.
         let nobody = services(&[(404, "{}"), (200, NOTCH)]);
         assert_eq!(look_up_by_name_patiently(&nobody, "notch", quick), Ok(None));
+    }
+
+    #[test]
+    fn ely_builtin_keys_verify_an_ely_signed_textures_property() {
+        use horizon_protocol::rsa::SignatureHash;
+        // Ely.by's `/session/profile/ffc8fdc95824509e8a57c99b940fb996?unsigned=false`
+        // textures property, as fetched 2026-12-15.
+        const VALUE: &str = "eyJ0aW1lc3RhbXAiOjE3OTczOTE2NTUzOTQsInByb2ZpbGVJZCI6ImZmYzhmZGM5NTgyNDUwOWU4YTU3Yzk5Yjk0MGZiOTk2IiwicHJvZmlsZU5hbWUiOiJFcmlja1NrcmF1Y2giLCJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly9lbHkuYnkvc3RvcmFnZS9za2lucy82OWM2NzQwZDI5OTNlNWQ2ZjZhN2ZjOTI0MjBlZmMyOS5wbmcifX19";
+        const SIGNATURE: &str = "thQjvX75PdpobqK7lBtutuYFiogCFFGDZAU0CalIVI9eGgNeTGMM68+ow/3nNhwlH95KSF+ka3gyH4mGri4P0ov/IzS4v45m52HaIBt5u1Cyq1MBAxhmWRWaqPzrdDZM7FcEVXZAJN8XWeiZjoi3eaVRj5NvYuyk4mP9+iAb3VJoy2x1kv5Ho7LB8iBtMBHHa1mLUZ5k1ASuta25XMd/wPA+Fe4roIqrvctspb5w4y/eLB4BJsxcSVxTp6e7E3Qjj1SN9S4u6rrOxmlPEUCAro5nVRkC4qZvFcFf0aHlYTdHrWSr1BnRuKNLPq2F9neZ2D0fhsBALt1jsZ39IC5Ytsdoex2U8DiundDx6jBD7rGAHxaaD2mbIymjIRTizS10wv8Qi3/97kgmdhNN5iRvUkNkqjMz//B3IIU8mWNaXHqFblA+HEAhXAko7bTrvbwJPTgbWvnb1QO/uKV/v74QH6YFB1w8TMC131yKqzDm6FEgo2jS1qTbHeDLMfoRek+XjvHTW39Kt94gSXh2Z5P/4xxBJS61JtaNxuX3EekFxdpyMzTjpT7Zq71I41iH8DXucP9h3xhhDbqxRIyvqarqn8twsixhnQqStcmypzocBS76xRmbIjpqbWS5zvbtCe8SFdq2Ut9dffmeLeMbPwSn+8NpE1Fq80DfK1GCmRwGeKU=";
+        let sets = super::services_key_sets(&horizon_core::ely::public_keys_answer(None)).unwrap();
+        assert!(sets.player_certificate.is_empty());
+        let signature = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(SIGNATURE)
+                .unwrap()
+        };
+        assert!(
+            sets.profile_property
+                .iter()
+                .any(|k| k.verify(SignatureHash::Sha1, VALUE.as_bytes(), &signature))
+        );
+        // Mojang-signed textures, as Ely.by's skins plugin passes on
+        // (docs.ely.by/en/skins-system.html, `/textures/signed/{nickname}`).
+        const MOJANG_VALUE: &str = "eyJ0aW1lc3RhbXAiOjE0ODYzMzcyNTQ4NzIsInByb2ZpbGVJZCI6ImM0ZjFlNTZmNjFkMTQwYTc4YzMyOGQ5MTY2ZWVmOWU3IiwicHJvZmlsZU5hbWUiOiJXaHlZb3VSZWFkVGhpcyIsInRleHR1cmVzIjp7IlNLSU4iOnsidXJsIjoiaHR0cDovL3RleHR1cmVzLm1pbmVjcmFmdC5uZXQvdGV4dHVyZS83Mzk1NmE4ZTY0ZWU2ZDhlYzY1NmFkYmI0NDA0ZjhlYmZmMzQxMWIwY2I5MGIzMWNiNDc2ZWNiOTk2ZDNiOCJ9fX0=";
+        const MOJANG_SIGNATURE: &str = "QH+1rlQJYk8tW+8WlSJnzxZZUL5RIkeOO33dq84cgNoxwCkzL95Zy5pbPMFhoiMXXablqXeqyNRZDQa+OewgDBSZxm0BmkNmwdTLzCPHgnlNYhwbO4sirg3hKjCZ82ORZ2q7VP2NQIwNvc3befiCakhDlMWUuhjxe7p/HKNtmKA7a/JjzmzwW7BWMv8b88ZaQaMaAc7puFQcu2E54G2Zk2kyv3T1Bm7bV4m7ymbL8McOmQc6Ph7C95/EyqIK1a5gRBUHPEFIEj0I06YKTHsCRFU1U/hJpk98xXHzHuULJobpajqYXuVJ8QEVgF8k8dn9VkS8BMbXcjzfbb6JJ36v7YIV6Rlt75wwTk2wr3C3P0ij55y0iXth1HjwcEKsg54n83d9w8yQbkUCiTpMbOqxTEOOS7G2O0ZDBJDXAKQ4n5qCiCXKZ4febv4+dWVQtgfZHnpGJUD3KdduDKslMePnECOXMjGSAOQou//yze2EkL2rBpJtAAiOtvBlm/aWnDZpij5cQk+pWmeHWZIf0LSSlsYRUWRDk/VKBvUTEAO9fqOxWqmSgQRUY2Ea56u0ZsBb4vEa1UY6mlJj3+PNZaWu5aP2E9Unh0DIawV96eW8eFQgenlNXHMmXd4aOra4sz2eeOnY53JnJP+eVE4cB1hlq8RA2mnwTtcy3lahzZonOWc=";
+        let mojang_signature = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(MOJANG_SIGNATURE)
+                .unwrap()
+        };
+        assert!(sets.profile_property.iter().any(|k| k.verify(
+            SignatureHash::Sha1,
+            MOJANG_VALUE.as_bytes(),
+            &mojang_signature
+        )));
+        let mut forged = signature.clone();
+        forged[10] ^= 1;
+        assert!(
+            !sets.profile_property
+                .iter()
+                .any(|k| k.verify(SignatureHash::Sha1, VALUE.as_bytes(), &forged))
+        );
     }
 
     #[test]

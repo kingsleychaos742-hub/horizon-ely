@@ -509,11 +509,27 @@ impl Game<'_> {
             );
         }
         for change in std::mem::take(&mut self.pad.connections) {
+            // Android: a controller coming hides the touch controls, the one playing going away
+            // brings them back (game/interface/android_touch.rs).
+            #[cfg(target_os = "android")]
+            {
+                match change {
+                    Connection::Connected(_) => self.android_touch_controller_active(),
+                    Connection::Disconnected { active: true } => {
+                        self.android_touch_controller_gone()
+                    }
+                    Connection::Disconnected { active: false } => {}
+                }
+            }
             self.pad_connection_notice(change);
         }
         self.ui.options.pad_glyphs = Glyphs::of(&self.settings.controller, self.pad.style);
         self.ui.options.pad_driving = self.pad.in_use && self.pad_focus_mode();
         let mut state = hardware.merge(&self.pad.injected);
+        // What a controller did, without the touch controls: only a controller (or the virtual
+        // pad) puts the pad in use, so a finger never brings up the menus' pad cursor or the
+        // controller's glyphs.
+        let controller_state = state;
         // Android: the touch controls play a controller too (game/interface/android_touch.rs).
         #[cfg(target_os = "android")]
         {
@@ -538,7 +554,10 @@ impl Game<'_> {
             }
             return;
         }
-        let activity = self.pad.activity.observe(&state, &self.settings.controller);
+        let activity = self
+            .pad
+            .activity
+            .observe(&controller_state, &self.settings.controller);
         for (i, (stick, deadzone)) in [
             (&mut state.left, self.settings.controller.move_deadzone),
             (&mut state.right, self.settings.controller.look_deadzone),
@@ -559,6 +578,9 @@ impl Game<'_> {
             self.last_input = Instant::now();
             self.pad.in_use = true;
             self.pad.keyboard_took_over = false;
+            // Android: a controller plays, so the touch controls hide until the next touch.
+            #[cfg(target_os = "android")]
+            self.android_touch_controller_active();
         }
         self.pad.state = state;
         self.pad_radial_frame();

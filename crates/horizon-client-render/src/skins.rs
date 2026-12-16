@@ -63,26 +63,27 @@ fn fetch_profile_property_keys() -> Vec<RsaPublicKey> {
         return Vec::new();
     };
     let Some(url) = crate::auth::endpoint(&doc, "authentication", "getPublicKeys") else {
-        // Ely.by: no getPublicKeys, but its authlib-injector adapter names the key it signs
-        // textures with.
-        return fetch_ely_property_key().into_iter().collect();
+        return Vec::new();
     };
+    // Ely.by's built-in document names built-in keys: its texture-signing key, and the one its
+    // authlib-injector metadata names now (`horizon_core::ely::public_keys_answer`).
+    if horizon_core::ely::is_builtin_public_keys(&url) {
+        let meta = http_get(horizon_core::ely::AUTHLIB_INJECTOR_META)
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        let keys = parse_profile_property_keys(
+            horizon_core::ely::public_keys_answer(meta.as_deref()).as_bytes(),
+        );
+        // A malformed fetched key must not cost the built-in one.
+        return if keys.is_empty() {
+            parse_profile_property_keys(horizon_core::ely::public_keys_answer(None).as_bytes())
+        } else {
+            keys
+        };
+    }
     let Some(body) = http_get(&url) else {
         return Vec::new();
     };
     parse_profile_property_keys(&body)
-}
-
-/// Ely.by's texture-signing key: `signaturePublickey` (PEM) in its authlib-injector metadata.
-fn fetch_ely_property_key() -> Option<RsaPublicKey> {
-    use base64::Engine;
-    let body = http_get(horizon_core::ely::AUTHLIB_INJECTOR_META)?;
-    let meta: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    let pem = meta.get("signaturePublickey")?.as_str()?;
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(horizon_core::ely::pem_body(pem))
-        .ok()?;
-    RsaPublicKey::from_der(&der).ok()
 }
 
 /// The `profilePropertyKeys` of a `getPublicKeys` answer; one bad key makes

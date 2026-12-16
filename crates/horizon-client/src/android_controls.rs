@@ -10,16 +10,36 @@
 //! joystick (dynamic, appearing under the thumb in the left quarter; a D-pad in `Mode::Dpad`),
 //! the camera dragged anywhere else, Jump, Sneak (hold; double tap toggles on the D-pad), Sprint,
 //! Attack (hold to mine; dragging on it turns the camera too) and Use, Inventory, Chat, Pause,
-//! Perspective, and the swap-hands and shield buttons when enabled. In `Mode::Tap` a short tap
-//! on the world uses and a long press attacks, as Bedrock does. Starling's editor, presets,
-//! custom buttons, GoyControl style and imported layouts are not part of this port.
+//! Perspective, and the swap-hands and shield buttons when enabled. A short tap on the world
+//! attacks the mob under the crosshair at once, in every mode (Starling's tap on a mob); in
+//! `Mode::Tap` a short tap on anything else uses and a long press attacks (mines), as Bedrock
+//! does. Over a screen a Back button sits in the top corner (Escape). While a physical controller
+//! plays, every touch control hides until a finger touches the screen again. Starling's editor,
+//! presets, custom buttons, GoyControl style and imported layouts are not part of this port.
 use crate::gamepad::{Button, PadState};
 use crate::hud::{HudAtlas, HudBatch, rgba};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-/// How long a finger rests on the world before it counts as a hold (Tap mode's mining).
+/// How long a finger rests on the world before it counts as a hold (Tap mode's mining); lifted
+/// sooner without dragging, it was a tap.
 const HOLD_DELAY: Duration = Duration::from_millis(350);
+
+/// The menu Back button's size as a fraction of the surface's height, before `button_scale`.
+const MENU_BACK_SIZE: f32 = 0.10;
+/// Its gap from the surface's edges, as a fraction of the height.
+const MENU_BACK_MARGIN: f32 = 0.025;
+/// Its least opacity: a Back button faded to nothing would still take taps.
+const MENU_BACK_MIN_OPACITY: f32 = 0.35;
+
+/// What a short tap on the world does (`TouchControls::world_tap_action`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapAction {
+    /// A left click: the mob under the crosshair is hit at once.
+    Attack,
+    /// A right click (tap to interact).
+    Use,
+}
 
 /// How the player moves and aims.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -356,13 +376,15 @@ pub struct TouchControls {
     /// The player's own crouch and sprint, shown on their buttons.
     pub sneaking: bool,
     pub sprinting: bool,
+    /// A physical controller plays: no control is drawn until a finger touches the screen.
+    controller_hidden: bool,
     fingers: BTreeMap<u64, (Role, [f32; 2])>,
     latched_controls: u16,
     sprint_latched: bool,
     last_sneak_tap: Option<Instant>,
     /// Buttons pressed for one poll (taps).
     pending: PadState,
-    /// A short tap on the world in Tap mode, for the next poll: use.
+    /// A short tap on the world, for the game's next poll ([`Self::take_world_tap`]).
     pending_tap: bool,
     aspect: f32,
 }
@@ -377,6 +399,7 @@ impl Default for TouchControls {
             toggle_crouch: false,
             sneaking: false,
             sprinting: false,
+            controller_hidden: false,
             fingers: BTreeMap::new(),
             latched_controls: 0,
             sprint_latched: false,
@@ -389,6 +412,50 @@ impl Default for TouchControls {
 }
 
 impl TouchControls {
+    /// A physical controller connected or sent input: the touch controls hide.
+    pub fn hide_for_controller(&mut self) {
+        self.controller_hidden = true;
+    }
+    /// The controller went away: the touch controls show again.
+    pub fn show(&mut self) {
+        self.controller_hidden = false;
+    }
+    /// The controls are hidden for a controller.
+    pub fn hidden(&self) -> bool {
+        self.controller_hidden
+    }
+    /// A finger touched the screen: the controls show again. True when they were hidden.
+    pub fn touch_started(&mut self) -> bool {
+        std::mem::replace(&mut self.controller_hidden, false)
+    }
+    /// The Back button over a screen: x, y, w, h as fractions of the surface, in the top right
+    /// corner (top left when left-handed), sized and faded with the other buttons.
+    pub fn menu_back_rect(&self) -> [f32; 4] {
+        let aspect = self.aspect();
+        let size = (MENU_BACK_SIZE * self.settings.button_scale.clamp(0.25, 3.0)).min(0.4);
+        let (w, h) = (size / aspect, size);
+        let margin_x = MENU_BACK_MARGIN / aspect;
+        let x = if self.settings.left_handed {
+            margin_x
+        } else {
+            1.0 - w - margin_x
+        };
+        [x.clamp(0.0, (1.0 - w).max(0.0)), MENU_BACK_MARGIN, w, h]
+    }
+    /// Whether `point` (fractions of the surface) is on the Back button, a little generously:
+    /// it sits in a corner a thumb reaches at an angle.
+    pub fn menu_back_at(&self, point: [f32; 2]) -> bool {
+        let [x, y, w, h] = self.menu_back_rect();
+        let slack = h * 0.2;
+        contains(
+            [x - slack / self.aspect(), y - slack, w + 2.0 * slack / self.aspect(), h + 2.0 * slack],
+            point,
+        )
+    }
+    /// The Back button's opacity: the controls' own, never less than a faint plate.
+    pub fn menu_back_opacity(&self) -> f32 {
+        (0.65 * self.settings.button_opacity.clamp(0.0, 1.0)).max(MENU_BACK_MIN_OPACITY)
+    }
     /// The surface's size, for the controls' proportions.
     pub fn viewport(&mut self, width: u32, height: u32) {
         self.aspect = width.max(1) as f32 / height.max(1) as f32;
@@ -506,10 +573,10 @@ impl TouchControls {
                 },
                 _,
             )) = self.fingers.remove(&id)
-                && (!self.crosshair() || self.settings.crosshair_gestures)
                 && !dragged
                 && since.elapsed() < HOLD_DELAY
             {
+                // Every mode: a tap on a mob hits it (`world_tap_action`).
                 self.pending_tap = true;
             }
             return [0.0; 2];
@@ -657,13 +724,30 @@ impl TouchControls {
         self.pending = PadState::default();
         self.pending_tap = false;
     }
-    /// The fingers' pad for this poll: what they hold, the taps since the last poll, and Tap
-    /// mode's world gestures (a short tap uses for one poll, a long press attacks while held).
+    /// A short tap on the world ended since the last call (lifted before [`HOLD_DELAY`] without
+    /// turning the camera). The game decides what it does with [`Self::world_tap_action`], since
+    /// only it knows what the crosshair is on.
+    pub fn take_world_tap(&mut self) -> bool {
+        std::mem::take(&mut self.pending_tap)
+    }
+    /// What a short tap on the world does, as Starling decides it: on a mob it attacks, at once
+    /// and in every mode (a left click, for one poll); elsewhere it uses where gestures are on
+    /// (Tap and D-pad modes, crosshair gestures), and does nothing in plain crosshair mode, so a
+    /// tap never breaks a block in creative. Holding still mines (`poll_state`).
+    pub fn world_tap_action(&self, on_entity: bool) -> Option<TapAction> {
+        if on_entity {
+            Some(TapAction::Attack)
+        } else if !self.crosshair() || self.settings.crosshair_gestures {
+            Some(TapAction::Use)
+        } else {
+            None
+        }
+    }
+    /// The fingers' pad for this poll: what they hold, the taps since the last poll, and the
+    /// world gestures' long press (attacks while held: mining). A short world tap is the game's
+    /// to act on ([`Self::take_world_tap`]).
     pub fn poll_state(&mut self) -> PadState {
         let mut state = self.state().merge(&std::mem::take(&mut self.pending));
-        if std::mem::take(&mut self.pending_tap) {
-            state.triggers[0] = 1.0;
-        }
         if !self.crosshair() || self.settings.crosshair_gestures {
             for (role, _) in self.fingers.values_mut() {
                 if let Role::Look {
@@ -751,8 +835,22 @@ impl TouchControls {
                 }),
             }
     }
+    /// The Back button over a screen, in the batch's GUI units; lighter while a finger holds it.
+    pub fn draw_menu_back(&self, b: &mut HudBatch, a: &HudAtlas, held: bool) {
+        if self.controller_hidden {
+            return;
+        }
+        let [x, y, rw, rh] = self.menu_back_rect();
+        let rect = [x * b.width, y * b.height, rw * b.width, rh * b.height];
+        let alpha = self.menu_back_opacity();
+        plate(b, a, rect, alpha, held);
+        draw_glyph(b, a, rect, ARROW_LEFT, rgba(255, 255, 255, (235.0 * alpha) as u8));
+    }
     /// The controls over the HUD, in the batch's GUI units.
     pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
+        if self.controller_hidden {
+            return;
+        }
         let (w, h) = (b.width, b.height);
         let aspect = self.aspect();
         for c in Control::ALL {
@@ -978,6 +1076,87 @@ mod tests {
         t.update(5, sneak, true, false);
         t.update(5, sneak, false, true);
         assert!(!t.poll_state().held(Button::RightStick));
+    }
+
+    #[test]
+    fn a_quick_tap_on_the_world_is_a_tap_in_every_mode() {
+        for mode in [Mode::Crosshair, Mode::Tap, Mode::Dpad] {
+            let mut t = TouchControls::default();
+            t.viewport(1920, 1080);
+            t.settings.mode = mode;
+            t.update(7, [0.5, 0.4], true, false);
+            t.update(7, [0.5, 0.4], false, true);
+            assert!(t.take_world_tap(), "{mode:?}");
+            assert!(!t.take_world_tap(), "a tap is taken once");
+            // The tap itself presses nothing: the game turns it into an attack or a use.
+            let state = t.poll_state();
+            assert_eq!(state.triggers, [0.0, 0.0], "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_tap_on_a_mob_attacks_and_elsewhere_follows_the_mode() {
+        let mut t = TouchControls::default();
+        assert_eq!(t.world_tap_action(true), Some(TapAction::Attack));
+        assert_eq!(t.world_tap_action(false), None);
+        t.settings.crosshair_gestures = true;
+        assert_eq!(t.world_tap_action(false), Some(TapAction::Use));
+        t.settings.crosshair_gestures = false;
+        t.settings.mode = Mode::Tap;
+        assert_eq!(t.world_tap_action(true), Some(TapAction::Attack));
+        assert_eq!(t.world_tap_action(false), Some(TapAction::Use));
+    }
+
+    #[test]
+    fn a_drag_or_a_hold_is_no_tap_and_the_hold_still_mines() {
+        let mut t = TouchControls::default();
+        t.viewport(1920, 1080);
+        t.settings.mode = Mode::Tap;
+        t.update(8, [0.5, 0.4], true, false);
+        t.update(8, [0.6, 0.4], false, false);
+        t.update(8, [0.6, 0.4], false, true);
+        assert!(!t.take_world_tap());
+        t.update(9, [0.5, 0.4], true, false);
+        std::thread::sleep(HOLD_DELAY + Duration::from_millis(30));
+        assert_eq!(t.poll_state().triggers[1], 1.0, "a long press attacks while held");
+        t.update(9, [0.5, 0.4], false, true);
+        assert!(!t.take_world_tap());
+        assert_eq!(t.poll_state().triggers[1], 0.0);
+    }
+
+    #[test]
+    fn a_controller_hides_the_controls_until_a_touch() {
+        let mut t = TouchControls::default();
+        assert!(!t.hidden());
+        t.hide_for_controller();
+        assert!(t.hidden());
+        assert!(t.touch_started());
+        assert!(!t.hidden());
+        assert!(!t.touch_started());
+        t.hide_for_controller();
+        t.show();
+        assert!(!t.hidden());
+    }
+
+    #[test]
+    fn the_menu_back_button_sits_in_the_top_corner_and_scales() {
+        let mut t = TouchControls::default();
+        t.viewport(2400, 1080);
+        let [x, y, w, h] = t.menu_back_rect();
+        assert!(x + w <= 1.0 && x + w > 0.95, "right edge {}", x + w);
+        assert!(y > 0.0 && y < 0.05);
+        assert!((h - MENU_BACK_SIZE).abs() < 1e-6);
+        assert!((w * t.aspect() - h).abs() < 1e-5, "square on screen");
+        assert!(t.menu_back_at([x + w / 2.0, y + h / 2.0]));
+        assert!(!t.menu_back_at([0.5, 0.5]));
+        t.settings.button_scale = 2.0;
+        assert!((t.menu_back_rect()[3] - 2.0 * MENU_BACK_SIZE).abs() < 1e-6);
+        t.settings.left_handed = true;
+        assert!(t.menu_back_rect()[0] < 0.05);
+        t.settings.button_opacity = 0.0;
+        assert_eq!(t.menu_back_opacity(), MENU_BACK_MIN_OPACITY);
+        t.settings.button_opacity = 1.0;
+        assert!(t.menu_back_opacity() > MENU_BACK_MIN_OPACITY);
     }
 
     #[test]

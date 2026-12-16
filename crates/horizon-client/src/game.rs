@@ -5358,10 +5358,11 @@ impl Game<'_> {
         self.draw_debug_overlay(batch, size);
         self.frame_graph
             .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
-        self.draw_pad_over_hud(batch);
-        // Android: the touch controls over the world (game/interface/android_touch.rs).
+        // Android: the touch controls over the world, or the Back button over a screen
+        // (game/interface/android_touch.rs), under the pad's cursor and radial menu.
         #[cfg(target_os = "android")]
         self.android_touch_draw(batch);
+        self.draw_pad_over_hud(batch);
     }
     #[cfg(test)]
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
